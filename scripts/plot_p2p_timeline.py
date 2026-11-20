@@ -347,10 +347,14 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         axis.axvline(x_coordinate(g_start), color="#2a9d8f", linestyle="--", linewidth=0.8)
         axis.axvline(x_coordinate(g_end), color="#e76f51", linestyle="--", linewidth=0.8)
 
-        # Overlay marker lines (e.g. collective-run reference points)
+        # Overlay marker lines (e.g. collective-run reference points).
+        # CLI --vline values are DURATIONS from the ML step start, so they
+        # are anchored at this step's ml_step_start (g_start) -- not at the
+        # axis origin, which may precede it (credit waits, early arrivals).
         for ov_x, ov_label, ov_ls, ov_color in (overlays or {}).get(ctrl_rank, []):
-            axis.axvline(ov_x, color=ov_color, linestyle=ov_ls, linewidth=1.0, alpha=0.75, zorder=5)
-            axis.text(ov_x, len(member_world_ranks) - 0.6, f" {ov_label}", rotation=90,
+            ov_pos = x_coordinate(g_start) + ov_x
+            axis.axvline(ov_pos, color=ov_color, linestyle=ov_ls, linewidth=1.0, alpha=0.75, zorder=5)
+            axis.text(ov_pos, len(member_world_ranks) - 0.6, f" {ov_label}", rotation=90,
                       fontsize=ts.ANNOT if _HAS_TS else 5.5, color=ov_color, ha="right", va="top", alpha=0.9)
 
         # Y-axis formatting: show world_rank and color code Local vs Remote
