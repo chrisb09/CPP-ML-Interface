@@ -28,6 +28,34 @@ except ImportError:
     _HAS_TS = False
 
 
+def read_collective_ref(diag_dir: Path):
+    """Per-controller cumulative phase-end times (ms) of a collective run,
+    averaged over the calls after warm-up (call >= 2):
+    {world_rank: (gather_end, inference_end, scatter_end)}."""
+    refs = {}
+    for path in sorted(diag_dir.glob("aix_rank_*.csv")):
+        rows = []
+        with open(path) as f:
+            for row in csv.DictReader(f):
+                if int(row["is_controller"]) != 1 or int(row["call"]) < 2:
+                    continue
+                gi = (float(row["gather_arrival_wait_s"])
+                      + float(row["gather_collective_s"])) * 1e3
+                fw = float(row["forward_gpu_ms"])
+                so = (float(row["scatter_arrival_wait_s"])
+                      + float(row["scatter_collective_s"])) * 1e3
+                rows.append((gi, fw, so))
+        if not rows:
+            continue
+        n = len(rows)
+        gi = sum(r[0] for r in rows) / n
+        fw = sum(r[1] for r in rows) / n
+        so = sum(r[2] for r in rows) / n
+        rank = int(path.stem.split("_")[-1])
+        refs[rank] = (gi, gi + fw, gi + fw + so)
+    return refs
+
+
 def read_events(directory: Path):
     events = []
     paths = sorted(directory.glob("aix_p2p_timeline_rank_*.csv"))
@@ -178,7 +206,7 @@ def synchronize_step_clocks(step_events, wg_map, latency_s: float = 3e-6):
 
 
 def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None,
-                overlays=None, output_name=None):
+                overlays=None, output_name=None, collective_ref=None):
     """Render one ML step as a multi-workgroup timeline.
 
     overlays: optional {controller_world_rank: [(x_ms, label, linestyle, color)]}
@@ -357,6 +385,23 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
             axis.text(ov_pos, len(member_world_ranks) - 0.6, f" {ov_label}", rotation=90,
                       fontsize=ts.ANNOT if _HAS_TS else 5.5, color=ov_color, ha="right", va="top", alpha=0.9)
 
+        # Collective reference phases (mini_app style): for each workgroup,
+        # dashed lines at the collective run's gather end, inference end and
+        # scatter end, anchored at this step's ml_step_start.
+        if collective_ref and ctrl_rank in collective_ref:
+            ref_ends = collective_ref[ctrl_rank]
+            for value, color, label in zip(
+                    ref_ends, ("#23764d", "#67508e", "#ad592b"),
+                    ("Collective gather end", "Collective inference end",
+                     "Collective scatter end")):
+                xpos = x_coordinate(g_start) + value
+                axis.axvline(xpos, color=color, ls="--", lw=0.65, zorder=5)
+                axis.text(xpos, len(member_world_ranks) - 0.6, f" {label}", rotation=90,
+                          fontsize=ts.ANNOT if _HAS_TS else 5.5, color=color,
+                          ha="right", va="top", alpha=0.9)
+            axis.set_xlim(right=max(axis.get_xlim()[1],
+                                     x_coordinate(g_start) + ref_ends[-1] * 1.02))
+
         # Y-axis formatting: show world_rank and color code Local vs Remote
         y_ticks = list(range(len(member_world_ranks)))
         y_labels = []
@@ -408,6 +453,11 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
 
     present_events = {e["event"] for e in step_events}
     legend_handles = [p for name, p in legend_candidates if name in present_events]
+    if collective_ref:
+        legend_handles += [Line2D([], [], color=c, ls="--", lw=0.65, label=l)
+                           for c, l in (("#23764d", "Collective gather end"),
+                                        ("#67508e", "Collective inference end"),
+                                        ("#ad592b", "Collective scatter end"))]
 
     if "solver_ml_step_start" in present_events:
         legend_handles.append(Line2D(
@@ -541,6 +591,10 @@ def main():
                         help="Vertical reference line drawn on every controller panel: "
                              "MS[:label[:dashed|dotted[:#rrggbb]]], e.g. "
                              "'893:collective mean:dashed:#e76f51'. Repeatable.")
+    parser.add_argument("--collective-ref", type=Path, default=None,
+                        help="aix_diagnostics directory of a collective run: draws, per "
+                             "workgroup, dashed lines at that run's gather end, inference "
+                             "end and scatter end (anchored at each step's ml_step_start).")
     args = parser.parse_args()
 
     events = read_events(args.timeline_dir)
@@ -583,7 +637,9 @@ def main():
 
     for step in selected_steps:
         render_step(events, step, output_dir, model_name, x_limit_ms=common_x_limit,
-                    overlays=overlays)
+                    overlays=overlays,
+                    collective_ref=read_collective_ref(args.collective_ref)
+                    if args.collective_ref else None)
     write_summary(events, output_dir, selected_steps, model_name)
 
 
