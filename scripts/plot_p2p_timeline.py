@@ -533,6 +533,10 @@ def main():
     parser.add_argument("--per-step-x", action="store_true",
                         help="Give every step its own x-axis span instead of one common span shared "
                              "by all rendered steps (default: common span for visual comparability).")
+    parser.add_argument("--vline", type=str, action="append", default=[],
+                        help="Vertical reference line drawn on every controller panel: "
+                             "MS[:label[:dashed|dotted[:#rrggbb]]], e.g. "
+                             "'893:collective mean:dashed:#e76f51'. Repeatable.")
     args = parser.parse_args()
 
     events = read_events(args.timeline_dir)
@@ -560,8 +564,22 @@ def main():
             spans.append((max(e["time_s"] for e in step_events) - start) * 1e3)
         common_x_limit = max(spans) if spans else None
 
+    overlays = None
+    if args.vline:
+        controller_ranks = sorted({e["world_rank"] for e in events if e["is_controller"]}) or [0]
+        lines = []
+        for spec in args.vline:
+            parts = spec.split(":")
+            x = float(parts[0])
+            label = parts[1] if len(parts) > 1 and parts[1] else f"{x:g} ms"
+            style = parts[2] if len(parts) > 2 and parts[2] in ("dashed", "dotted") else "dashed"
+            color = parts[3] if len(parts) > 3 else "#e76f51"
+            lines.append((x, label, style, color))
+        overlays = {r: lines for r in controller_ranks}
+
     for step in selected_steps:
-        render_step(events, step, output_dir, model_name, x_limit_ms=common_x_limit)
+        render_step(events, step, output_dir, model_name, x_limit_ms=common_x_limit,
+                    overlays=overlays)
     write_summary(events, output_dir, selected_steps, model_name)
 
 
