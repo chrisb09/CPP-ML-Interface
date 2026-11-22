@@ -118,23 +118,19 @@ def get_workgroup_mapping(events):
 
     wg_map = {c: [] for c in controller_ranks}
     for w in all_world_ranks:
-        # Check if w is a controller
         if w in controller_ranks:
             wg_map[w].append(w)
-        else:
-            # Find worker's controller from its events (peer_workgroup_rank == 0)
-            worker_events = [e for e in events if e["world_rank"] == w]
-            ctrl_for_w = None
-            if worker_events:
-                # Find controller rank in same group:
-                # In AIx RR distribution, controller is rank 0 in workgroup communicator
-                # We can match by finding which controller rank received/sent to this worker
-                for ctrl in controller_ranks:
-                    # Check if controller has events referencing range_first_rank/samples matching worker
-                    pass
-            # Deterministic RR assignment fallback: w % num_controllers -> controller_ranks[w % num_controllers]
-            target_ctrl = controller_ranks[w % num_controllers]
-            wg_map[target_ctrl].append(w)
+    # Standard AIxeleratorService gpuAffineRR grouping: GPU controllers are
+    # the lowest local rank per GPU NUMA node; all NON-controller ranks are
+    # enumerated in world-rank order (the work-type communicator split in
+    # gpuAffineRRDistribution.cpp) and assigned round-robin to the sorted
+    # controller list. Modulo on the world rank is only equivalent when the
+    # per-node controller count divides the device total (true for
+    # 24c1g/96c4g/192c4g; at 384c16g, 4 controllers per node meet 16
+    # devices, which shifts every GPU-node worker into the wrong group).
+    non_controller_ranks = [w for w in all_world_ranks if w not in controller_ranks]
+    for i, w in enumerate(non_controller_ranks):
+        wg_map[controller_ranks[i % num_controllers]].append(w)
 
     for c in wg_map:
         wg_map[c] = sorted(list(set(wg_map[c])))
