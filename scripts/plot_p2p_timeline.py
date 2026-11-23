@@ -201,7 +201,7 @@ def synchronize_step_clocks(step_events, wg_map, latency_s: float = 3e-6):
     return synchronized_events
 
 
-def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None,
+def render_step(events, step, output_dir: Path, model_name: str, solver_name: str = "OpenFOAM", x_limit_ms=None,
                 overlays=None, output_name=None, collective_ref=None):
     """Render one ML step as a multi-workgroup timeline.
 
@@ -219,8 +219,8 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
 
     start = min(event["time_s"] for event in step_events)
 
-    def x_coordinate(time_s):
-        return (time_s - start) * 1e3
+    def x_coordinate(time_s, origin=None):
+        return (time_s - (origin if origin is not None else start)) * 1e3
 
     # x_limit_ms: common x-axis span (ms) shared across all rendered steps of a
     # run, so step figures remain directly comparable. Falls back to this
@@ -274,6 +274,18 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         member_world_ranks = wg_map[ctrl_rank]
         ctrl_events = [e for e in step_events if e["world_rank"] == ctrl_rank]
 
+        # Per-panel x origin: this workgroup's own controller step start.
+        # Controllers live on different nodes whose clocks are only
+        # NTP-aligned; anchoring every panel at the global first event
+        # shifted whole panels by the inter-node clock skew (up to ~60 ms
+        # at 384c16g across the four GPU nodes).
+        _panel_t0 = next((e["time_s"] for e in ctrl_events if e["event"] == "ml_step_start"), None)
+        if _panel_t0 is None:
+            _panel_t0 = min(e["time_s"] for e in step_events if e["world_rank"] in member_world_ranks)
+
+        def _xpanel(t, _o=_panel_t0):
+            return (t - _o) * 1e3
+
         # Map world rank to y-axis index in this subplot
         rank_to_y = {r: i for i, r in enumerate(member_world_ranks)}
         ctrl_y = rank_to_y[ctrl_rank]
@@ -302,27 +314,27 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
             # Credit wait segment: worker blocked on credit receive, before it can send input.
             credit_wait = [e["time_s"] for e in r_events if e["event"] == "input_credit_wait_start"]
             if credit_wait and send and send[0] >= credit_wait[0]:
-                axis.broken_barh([(x_coordinate(credit_wait[0]), x_coordinate(send[0]) - x_coordinate(credit_wait[0]))],
+                axis.broken_barh([(_xpanel(credit_wait[0]), _xpanel(send[0]) - _xpanel(credit_wait[0]))],
                                  (y_pos + 0.31, 0.11), facecolors="#f0c040", edgecolors="none")
 
             if send and send_comp and send_comp[0] >= send[0]:
-                axis.broken_barh([(x_coordinate(send[0]), x_coordinate(send_comp[0]) - x_coordinate(send[0]))],
+                axis.broken_barh([(_xpanel(send[0]), _xpanel(send_comp[0]) - _xpanel(send[0]))],
                                  (y_pos - 0.31, 0.27), facecolors="#4c9ed9", edgecolors="none")
 
             if res_send_start and res_recv and res_recv[-1] >= res_send_start[0]:
-                axis.broken_barh([(x_coordinate(res_send_start[0]), x_coordinate(res_recv[-1]) - x_coordinate(res_send_start[0]))],
+                axis.broken_barh([(_xpanel(res_send_start[0]), _xpanel(res_recv[-1]) - _xpanel(res_send_start[0]))],
                                  (y_pos + 0.04, 0.27), facecolors="#f4a261", edgecolors="none")
 
             # Per-rank solver entry marker (from the solver timeline): when this rank starts its ML step.
             for t in [e["time_s"] for e in step_events
                       if e["world_rank"] == r and e["event"] == "solver_ml_step_start"]:
-                axis.plot(x_coordinate(t), y_pos + 0.46, marker="^", color="#111111",
+                axis.plot(_xpanel(t), y_pos + 0.46, marker="^", color="#111111",
                           markersize=6, zorder=6, clip_on=False)
 
             # Controller credit-send tick targeting this worker's workgroup rank.
             for t in [e["time_s"] for e in ctrl_events
                       if e["event"] == "input_credit_send" and e["peer_workgroup_rank"] == worker_wg_rank]:
-                axis.plot(x_coordinate(t), y_pos - 0.43, marker="v", color="#f0c040",
+                axis.plot(_xpanel(t), y_pos - 0.43, marker="v", color="#f0c040",
                           markersize=6, zorder=6, clip_on=False)
 
         # Draw controller lane events on controller's y_pos
@@ -333,8 +345,8 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
                         and c["range_end_rank"] == event["range_end_rank"]
                         and c["time_s"] >= event["time_s"]]
                 if ends:
-                    begin = x_coordinate(event["time_s"])
-                    axis.broken_barh([(begin, x_coordinate(ends[0]["time_s"]) - begin)],
+                    begin = _xpanel(event["time_s"])
+                    axis.broken_barh([(begin, _xpanel(ends[0]["time_s"]) - begin)],
                                      (ctrl_y - 0.24, 0.22), facecolors="#8e6bbd", alpha=0.9)
                     chunk_label = str(event["range_first_rank"]) if event["range_end_rank"] == event["range_first_rank"] + 1 \
                         else f"{event['range_first_rank']}-{event['range_end_rank'] - 1}"
@@ -359,8 +371,8 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
                         and c["sample_start"] == event["sample_start"]
                         and c["time_s"] >= event["time_s"]]
                 if ends:
-                    begin = x_coordinate(event["time_s"])
-                    axis.broken_barh([(begin, x_coordinate(ends[0]["time_s"]) - begin)],
+                    begin = _xpanel(event["time_s"])
+                    axis.broken_barh([(begin, _xpanel(ends[0]["time_s"]) - begin)],
                                      (ctrl_y + lane_offset, 0.09), facecolors=color)
 
                     if start_name == "torch_forward_start":
@@ -369,7 +381,7 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         # Controller solver-entry marker (from the solver timeline).
         for t in [e["time_s"] for e in step_events
                   if e["world_rank"] == ctrl_rank and e["event"] == "solver_ml_step_start"]:
-            axis.plot(x_coordinate(t), ctrl_y - 0.43, marker="^", color="#111111",
+            axis.plot(_xpanel(t), ctrl_y - 0.43, marker="^", color="#111111",
                       markersize=6, zorder=6, clip_on=False)
 
         # Global start/end lines
@@ -377,15 +389,15 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         solver_ends = [e["time_s"] for e in step_events if e["event"] in ("solver_ml_step_end", "ml_step_end")]
         g_start = min(solver_starts) if solver_starts else start
         g_end = max(solver_ends) if solver_ends else max(e["time_s"] for e in step_events)
-        axis.axvline(x_coordinate(g_start), color="#2a9d8f", linestyle="--", linewidth=0.8)
-        axis.axvline(x_coordinate(g_end), color="#e76f51", linestyle="--", linewidth=0.8)
+        axis.axvline(_xpanel(g_start), color="#2a9d8f", linestyle="--", linewidth=0.8)
+        axis.axvline(_xpanel(g_end), color="#e76f51", linestyle="--", linewidth=0.8)
 
         # Overlay marker lines (e.g. collective-run reference points).
         # CLI --vline values are DURATIONS from the ML step start, so they
         # are anchored at this step's ml_step_start (g_start) -- not at the
         # axis origin, which may precede it (credit waits, early arrivals).
         for ov_x, ov_label, ov_ls, ov_color in (overlays or {}).get(ctrl_rank, []):
-            ov_pos = x_coordinate(g_start) + ov_x
+            ov_pos = ov_x
             axis.axvline(ov_pos, color=ov_color, linestyle=ov_ls, linewidth=1.0, alpha=0.75, zorder=5)
             axis.text(ov_pos, len(member_world_ranks) - 0.6, f" {ov_label}", rotation=90,
                       fontsize=ts.ANNOT if _HAS_TS else 5.5, color=ov_color, ha="right", va="top", alpha=0.9)
@@ -399,12 +411,12 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
                     ref_ends, ("#23764d", "#67508e", "#ad592b"),
                     ("Collective gather end", "Collective inference end",
                      "Collective scatter end")):
-                xpos = x_coordinate(g_start) + value
+                xpos = value
                 axis.axvline(xpos, color=color, ls="--", lw=0.65, zorder=5)
                 axis.text(xpos, len(member_world_ranks) - 0.6, f" {label}", rotation=90,
                           fontsize=ts.ANNOT if _HAS_TS else 5.5, color=color,
                           ha="right", va="top", alpha=0.9)
-            x_right = max(x_right, x_coordinate(g_start) + ref_ends[-1] * 1.02)
+            x_right = max(x_right, ref_ends[-1] * 1.02)
 
         # Y-axis formatting: show world_rank and color code Local vs Remote
         y_ticks = list(range(len(member_world_ranks)))
@@ -437,7 +449,7 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         axis.tick_params(axis="x", labelsize=ts.TICK if _HAS_TS else 7)
         axis.grid(axis="x", alpha=0.15, linewidth=0.4)
 
-    axes[-1, 0].set_xlabel("Clock-corrected time since first event (ms)",
+    axes[-1, 0].set_xlabel("Time since this workgroup's ML step start (ms)",
                             fontsize=ts.AXIS_LABEL if _HAS_TS else 8)
 
     # Controller performance lines
@@ -492,7 +504,7 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
     rect_top = max(0.75, 1.0 - reserved_in / fig_height)
 
     figure.suptitle(
-        f"AIx P2P Hetjob ML Step {step} | Model: {model_name} | {num_wgs} GPU Workgroups",
+        f"{solver_name} $\\cdot$ AIx P2P ML step {step} $\\cdot$ model: {model_name} $\\cdot$ {num_wgs} GPU workgroups",
         fontsize=ts.FIGURE_TITLE if _HAS_TS else 11, y=1.0 - 0.02 / fig_height, va="top")
     figure.legend(
         handles=legend_handles, loc="upper center",
@@ -547,6 +559,25 @@ def write_summary(events, output_dir: Path, selected_steps, model_name: str):
         writer.writerows(rows)
 
 
+def resolve_solver_name(timeline_dir: Path, metadata: Dict[str, Any]) -> str:
+    if metadata.get("solver"):
+        return metadata["solver"]
+    for candidate in [timeline_dir / "run_metadata.json",
+                      timeline_dir.parent / "run_metadata.json",
+                      timeline_dir.parent.parent / "run_metadata.json"]:
+        if candidate.exists():
+            try:
+                m = json.loads(candidate.read_text())
+                if m.get("solver"):
+                    return m["solver"]
+            except Exception:
+                pass
+    path_str = str(timeline_dir.resolve()).lower()
+    if "h2_camp" in path_str or "h2_full" in path_str:
+        return "reactiveMLFoam"
+    return "OpenFOAM"
+
+
 def resolve_model_name(args_model: Optional[str], timeline_dir: Path, metadata: Dict[str, Any]) -> str:
     if args_model:
         return args_model
@@ -578,6 +609,10 @@ def resolve_model_name(args_model: Optional[str], timeline_dir: Path, metadata: 
         return "transformer_mlp"
     if "perfect" in path_str:
         return "perfect_model"
+    if "h2_camp" in path_str or "h2_full" in path_str:
+        # reactingMLFoam H2 case, manifold chemistry surrogate (manifold FNN
+        # over the reaction manifold, modelType H2_ML in constant/MLProperties)
+        return "H2 manifold surrogate"
 
     return "unknown"
 
@@ -609,6 +644,7 @@ def main():
     metadata_path = args.timeline_dir / "timeline_metadata.json"
     metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
     model_name = resolve_model_name(args.model, args.timeline_dir, metadata)
+    solver_name = resolve_solver_name(args.timeline_dir, metadata)
     warmup_steps = metadata.get("warmup_steps", 0)
     selected_steps = args.step or [step for step in sorted({event["step"] for event in events}) if step >= warmup_steps]
 
@@ -640,7 +676,7 @@ def main():
         overlays = {r: lines for r in controller_ranks}
 
     for step in selected_steps:
-        render_step(events, step, output_dir, model_name, x_limit_ms=common_x_limit,
+        render_step(events, step, output_dir, model_name, solver_name=solver_name, x_limit_ms=common_x_limit,
                     overlays=overlays,
                     collective_ref=read_collective_ref(args.collective_ref)
                     if args.collective_ref else None)
