@@ -202,13 +202,14 @@ def synchronize_step_clocks(step_events, wg_map, latency_s: float = 3e-6):
 
 
 def render_step(events, step, output_dir: Path, model_name: str, solver_name: str = "OpenFOAM", x_limit_ms=None,
-                overlays=None, output_name=None, collective_ref=None):
+                overlays=None, output_name=None, collective_ref=None, fmt: str = "png"):
     """Render one ML step as a multi-workgroup timeline.
 
     overlays: optional {controller_world_rank: [(x_ms, label, linestyle, color)]}
     dict of vertical marker lines drawn on the corresponding workgroup panel
     (e.g. to compare against another run, times must already be on this
-    figure's axis). output_name overrides the default PNG filename.
+    figure's axis). output_name overrides the default filename. fmt selects the
+    output format: png/pdf/svg/pgf (pgf needs a TeX installation).
     """
     step_events = [event for event in events if event["step"] == step]
     if not step_events:
@@ -513,15 +514,19 @@ def render_step(events, step, output_dir: Path, model_name: str, solver_name: st
         columnspacing=1.0, handlelength=1.4)
 
     figure.tight_layout(rect=(0, 0, 1, rect_top))
-    png_name = output_name or f"p2p_timeline_step_{step:03d}.png"
+    fmt = (fmt or "png").lower().lstrip(".")
+    if output_name:
+        png_name = output_name if output_name.lower().endswith("." + fmt) else f"{output_name}.{fmt}"
+    else:
+        png_name = f"p2p_timeline_step_{step:03d}.{fmt}"
     png_path = output_dir / png_name
     if _HAS_TS:
-        # Save PNG only (no PGF/PDF for timeline frames — they're not LaTeX-included)
+        # Default to raster, but allow vector/PDF/PGF export on request.
         import matplotlib
         matplotlib.rcParams.setdefault("savefig.dpi", 180)
-        figure.savefig(png_path, dpi=180, bbox_inches="tight")
+        figure.savefig(png_path, dpi=180, format=fmt, bbox_inches="tight")
     else:
-        figure.savefig(png_path, dpi=180)
+        figure.savefig(png_path, dpi=180, format=fmt)
     plt.close(figure)
 
 
@@ -634,6 +639,8 @@ def main():
                         help="aix_diagnostics directory of a collective run: draws, per "
                              "workgroup, dashed lines at that run's gather end, inference "
                              "end and scatter end (anchored at each step's ml_step_start).")
+    parser.add_argument("--format", default="png", choices=["png", "pdf", "svg", "pgf"],
+                        help="Output format (default: png). pgf requires a TeX installation.")
     args = parser.parse_args()
 
     events = read_events(args.timeline_dir)
@@ -677,7 +684,7 @@ def main():
 
     for step in selected_steps:
         render_step(events, step, output_dir, model_name, solver_name=solver_name, x_limit_ms=common_x_limit,
-                    overlays=overlays,
+                    overlays=overlays, fmt=args.format,
                     collective_ref=read_collective_ref(args.collective_ref)
                     if args.collective_ref else None)
     write_summary(events, output_dir, selected_steps, model_name)

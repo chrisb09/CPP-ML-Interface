@@ -28,7 +28,16 @@ except ImportError:
     pass
 
 R = Path("/hpcwork/ro092286/cmi_workspace/results/h2_full")
+import os as _os
 OUT = Path("/hpcwork/ro092286/cmi_workspace/results/figures/h2_full")
+FIG_FORMAT = _os.environ.get("CMI_FIG_FORMAT", "png").lower().lstrip(".")
+if FIG_FORMAT not in ("png", "pdf", "svg", "pgf"):
+    raise SystemExit(f"CMI_FIG_FORMAT must be png|pdf|svg|pgf, got {FIG_FORMAT!r}")
+
+
+def _out_path(fname):
+    stem = fname.rsplit(".", 1)[0] if "." in fname else fname
+    return OUT / f"{stem}.{FIG_FORMAT}"
 
 
 def steps(d):
@@ -241,9 +250,9 @@ def chart(fname, title, groups, singles, color_pairs, multis, pred_pair,
     lowest = min([_bottom(t) for t in sub_texts] + [tick_bottom])
     ax.text(0.5, lowest - 0.028, caption, transform=ax.transAxes,
             ha="center", va="top", fontsize=7.6, color="0.25")
-    fig.savefig(OUT / fname, dpi=200, bbox_inches="tight")
+    fig.savefig(_out_path(fname), dpi=200, format=FIG_FORMAT, bbox_inches="tight")
     plt.close(fig)
-    print(f"wrote {fname}")
+    print(f"wrote {_out_path(fname).name}")
 
 
 def predictions(coll_dir, nopipe_dir, ranks_per_controller):
