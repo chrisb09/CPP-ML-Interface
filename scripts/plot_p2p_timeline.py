@@ -233,6 +233,15 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         controller_ranks = [0]
     min_gpu_rank = min(controller_ranks) if controller_ranks else 0
 
+    # Widest x the figure must show: data range, collective-reference lines
+    # and vline overlays can all exceed the events' own span -- track them so
+    # the final set_xlim below does not clip the reference lines.
+    x_right = max_x + 0.8
+    if overlays:
+        for lines in overlays.values():
+            for x_ms, _, _, _ in lines:
+                x_right = max(x_right, x_ms + 1.0)
+
     num_wgs = len(controller_ranks)
     fig_height = max(4.0, 1.2 + 0.28 * sum(len(wg_map[c]) for c in controller_ranks))
 
@@ -395,8 +404,7 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
                 axis.text(xpos, len(member_world_ranks) - 0.6, f" {label}", rotation=90,
                           fontsize=ts.ANNOT if _HAS_TS else 5.5, color=color,
                           ha="right", va="top", alpha=0.9)
-            axis.set_xlim(right=max(axis.get_xlim()[1],
-                                     x_coordinate(g_start) + ref_ends[-1] * 1.02))
+            x_right = max(x_right, x_coordinate(g_start) + ref_ends[-1] * 1.02)
 
         # Y-axis formatting: show world_rank and color code Local vs Remote
         y_ticks = list(range(len(member_world_ranks)))
@@ -425,7 +433,7 @@ def render_step(events, step, output_dir: Path, model_name: str, x_limit_ms=None
         axis.set_ylabel(f"GPU Workgroup {wg_idx}\n(Controller r{ctrl_rank})",
                         fontsize=ts.TICK if _HAS_TS else 7.5, weight="bold")
         axis.set_ylim(-0.8, len(member_world_ranks) - 0.2)
-        axis.set_xlim(-0.4, max_x + 0.8)
+        axis.set_xlim(-0.4, x_right)
         axis.tick_params(axis="x", labelsize=ts.TICK if _HAS_TS else 7)
         axis.grid(axis="x", alpha=0.15, linewidth=0.4)
 
