@@ -86,6 +86,7 @@ private:
     bool solver_readiness_wait_ = false;
     uint64_t frame_id_ = 0;
     MPI_Comm control_comm_ = MPI_COMM_NULL;
+    bool control_comm_owned_ = false;
 
     std::vector<double> meta_buffer_;
     std::vector<double> data_buffer_;

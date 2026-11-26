@@ -22,6 +22,19 @@
 #endif
 #endif
 
+#ifdef PHYDLL_DL_USE_TENSORFLOW
+// TF C API path (mirrors the AIxeleratorService tensorflowInference strategy
+// and the import-time device pinning validated in the RedisAI fix): the
+// client loads a frozen GraphDef, pins it to its GPU at import time and
+// runs TF_SessionRun per frame. The physics wire format is double; the
+// graph is executed in float32 with conversions at the client boundary.
+extern "C" {
+#include "tensorflow/c/c_api.h"
+}
+#include <fstream>
+#include <sstream>
+#endif
+
 #ifdef USE_SCOREP
 #if __has_include(<scorep/SCOREP_User.h>)
 #include <scorep/SCOREP_User.h>
@@ -253,6 +266,14 @@ int main(int argc, char **argv) {
     torch::jit::script::Module model;
     torch::Device torch_device(torch::kCPU);
 #endif
+#ifdef PHYDLL_DL_USE_TENSORFLOW
+    bool use_tf = false;
+    TF_Graph *tf_graph = nullptr;
+    TF_Session *tf_session = nullptr;
+    TF_Output tf_input_op = {nullptr, 0};
+    TF_Output tf_output_op = {nullptr, 0};
+    int tf_gpu_id = -1;
+#endif
 
     phydll_dl::DlRuntime runtime(dl_count);
     runtime.initialize();
@@ -267,6 +288,7 @@ int main(int argc, char **argv) {
     std::vector<long long> rank_total_output(ndest, 0);
     std::vector<int> rank_layout_kind(ndest, 0);
     std::vector<int> rank_phy_count(ndest, 0);
+    std::vector<std::vector<int64_t>> rank_input_shapes(ndest);
     for (int i = 0; i < ndest; ++i)
     {
         int source_rank = dests[i];
@@ -295,6 +317,9 @@ int main(int argc, char **argv) {
             rank_total_input[i] = p2p_meta.total_input;
             rank_total_output[i] = p2p_meta.total_output;
             rank_layout_kind[i] = p2p_meta.layout_kind;
+            if (!p2p_meta.input_shapes.empty()) {
+                rank_input_shapes[i] = p2p_meta.input_shapes.front();
+            }
             rank_phy_count[i] = p2p_meta.phy_count;
         }
     }
@@ -381,7 +406,145 @@ int main(int argc, char **argv) {
         }
 
         if (meta_initialized && !model_loaded) {
+#ifdef PHYDLL_DL_USE_TENSORFLOW
+            use_tf = (final_meta.backend == "TF" || final_meta.backend == "tf");
+            if (use_tf && model_path.empty()) {
+                std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF backend selected but no model path.\n");
+                MPI_Abort(MPI_COMM_WORLD, 1);
+            }
+            if (use_tf) {
+                // Read the frozen GraphDef blob.
+                std::ifstream graph_file(model_path, std::ios::binary);
+                if (!graph_file) {
+                    std::fprintf(stderr, "[PHYDLL:DL] ERROR: cannot open TF model file '%s'.\n",
+                                 model_path.c_str());
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+                std::ostringstream graph_stream;
+                graph_stream << graph_file.rdbuf();
+                const std::string graph_blob = graph_stream.str();
+
+                const bool wants_gpu =
+                    !device_name.empty() && device_name != "CPU" && device_name != "cpu";
+
+                TF_Status *st = TF_NewStatus();
+                tf_graph = TF_NewGraph();
+                TF_ImportGraphDefOptions *import_opts = TF_NewImportGraphDefOptions();
+                TF_SessionOptions *session_opts = TF_NewSessionOptions();
+
+                if (wants_gpu) {
+                    // GPU: allow_growth only. Per-GPU pinning is done via the
+                    // import-time default device (TF's process-global
+                    // virtual->physical GPU map forbids per-session
+                    // visible_device_list; see the RedisAI fix).
+                    static const uint8_t allow_growth[4] = {0x32, 0x02, 0x20, 0x01};
+                    TF_SetConfig(session_opts, (const void *)allow_growth, 4, st);
+                    if (TF_GetCode(st) != TF_OK) {
+                        std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF session config: %s\n", TF_Message(st));
+                        MPI_Abort(MPI_COMM_WORLD, 1);
+                    }
+
+                    // Map this DL rank to a GPU (round-robin over the local
+                    // DL ranks; env override PHYDLL_DL_GPU_ID).
+                    MPI_Comm dl_comm = phydll_get_local_mpi_comm();
+                    MPI_Comm local_dl_comm = MPI_COMM_NULL;
+                    MPI_Comm_split_type(dl_comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL, &local_dl_comm);
+                    int local_dl_rank_tf = 0;
+                    MPI_Comm_rank(local_dl_comm, &local_dl_rank_tf);
+                    MPI_Comm_free(&local_dl_comm);
+
+                    // Enumerate GPUs through a probe session. IMPORTANT:
+                    // the probe must run on a throwaway graph — creating a
+                    // session on the model graph would freeze its version,
+                    // and TF_GraphImportGraphDef after that is illegal (the
+                    // executor can hang on the first SessionRun).
+                    TF_Status *probe_status = TF_NewStatus();
+                    TF_Graph *probe_graph = TF_NewGraph();
+                    TF_Session *probe = TF_NewSession(probe_graph, session_opts, probe_status);
+                    int gpu_count = 0;
+                    if (probe && TF_GetCode(probe_status) == TF_OK) {
+                        TF_DeviceList *devices = TF_SessionListDevices(probe, probe_status);
+                        const int n = TF_DeviceListCount(devices);
+                        for (int i = 0; i < n; ++i) {
+                            if (std::strcmp(TF_DeviceListType(devices, i, probe_status), "GPU") == 0) {
+                                ++gpu_count;
+                            }
+                        }
+                        TF_DeleteDeviceList(devices);
+                    }
+                    if (probe) {
+                        TF_CloseSession(probe, probe_status);
+                        TF_DeleteSession(probe, probe_status);
+                    }
+                    TF_DeleteGraph(probe_graph);
+                    TF_DeleteStatus(probe_status);
+
+                    if (gpu_count > 0) {
+                        tf_gpu_id = local_dl_rank_tf % gpu_count;
+                        tf_gpu_id = get_env_int("PHYDLL_DL_GPU_ID", tf_gpu_id);
+                        char pin[32];
+                        std::snprintf(pin, sizeof(pin), "/GPU:%d", tf_gpu_id);
+                        TF_ImportGraphDefOptionsSetDefaultDevice(import_opts, pin);
+                        std::cerr << "[PHYDLL:DL] TF client: local DL rank " << local_dl_rank_tf
+                                  << " pinned to " << pin << " (" << gpu_count << " GPUs visible)"
+                                  << std::endl;
+                    } else {
+                        std::cerr << "[PHYDLL:DL] TF client: GPU requested but none visible; "
+                                     "continuing unpinned (CPU placement)" << std::endl;
+                    }
+                } else {
+                    // CPU: config.device_count = {'GPU': 0}
+                    static const uint8_t no_gpu[9] = {0x0a, 0x07, 0x0a, 0x03, 0x47,
+                                                      0x50, 0x55, 0x10, 0x00};
+                    TF_SetConfig(session_opts, (const void *)no_gpu, 9, st);
+                    if (TF_GetCode(st) != TF_OK) {
+                        std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF session config: %s\n", TF_Message(st));
+                        MPI_Abort(MPI_COMM_WORLD, 1);
+                    }
+                }
+
+                TF_Buffer buffer;
+                std::memset(&buffer, 0, sizeof(buffer));
+                buffer.length = graph_blob.size();
+                buffer.data = graph_blob.data();
+                TF_GraphImportGraphDef(tf_graph, &buffer, import_opts, st);
+                if (TF_GetCode(st) != TF_OK) {
+                    std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF graph import failed: %s\n", TF_Message(st));
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+
+                tf_session = TF_NewSession(tf_graph, session_opts, st);
+                if (TF_GetCode(st) != TF_OK) {
+                    std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF session creation failed: %s\n", TF_Message(st));
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+
+                // Resolve input/output operations by label (op names, no
+                // ":0" suffix), mirroring RedisAI's INPUTS/OUTPUTS contract.
+                const char *input_label = std::getenv("PHYDLL_DL_TF_INPUT_LABELS");
+                const char *output_label = std::getenv("PHYDLL_DL_TF_OUTPUT_LABELS");
+                const std::string in_name = input_label ? input_label : "keras_tensor";
+                const std::string out_name = output_label ? output_label : "Identity";
+                tf_input_op.oper = TF_GraphOperationByName(tf_graph, in_name.c_str());
+                tf_output_op.oper = TF_GraphOperationByName(tf_graph, out_name.c_str());
+                if (tf_input_op.oper == nullptr || tf_output_op.oper == nullptr) {
+                    std::fprintf(stderr,
+                                 "[PHYDLL:DL] ERROR: TF graph has no op named '%s' (input) or '%s' "
+                                 "(output). Set PHYDLL_DL_TF_{INPUT,OUTPUT}_LABELS.\n",
+                                 in_name.c_str(), out_name.c_str());
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+
+                TF_DeleteImportGraphDefOptions(import_opts);
+                TF_DeleteSessionOptions(session_opts);
+                TF_DeleteStatus(st);
+                std::cerr << "[PHYDLL:DL] TF model loaded: " << model_path
+                          << " (input '" << in_name << "', output '" << out_name << "')"
+                          << std::endl;
+            }
+#endif
 #ifdef PHYDLL_DL_USE_TORCH
+            if (!use_tf) {
             const bool wants_gpu = !device_name.empty() && device_name != "CPU" && device_name != "cpu";
             if (wants_gpu) {
                 // Query the communicator containing only the DL ranks (after initialization)
@@ -433,8 +596,13 @@ int main(int argc, char **argv) {
                     MPI_Abort(MPI_COMM_WORLD, 1);
                 }
             }
+            } // !use_tf
 #else
-            if (!model_path.empty()) {
+            if (!model_path.empty()
+#ifdef PHYDLL_DL_USE_TENSORFLOW
+                && !use_tf
+#endif
+            ) {
                 std::cerr << "Model path provided, but libtorch is not enabled." << std::endl;
             }
 #endif
@@ -466,7 +634,7 @@ int main(int argc, char **argv) {
         bool used_model = false;
 
 #ifdef PHYDLL_DL_USE_TORCH
-        if (!model_path.empty()) {
+        if (!model_path.empty() && !use_tf) {
             #ifdef USE_SCOREP
             if (profile_details) SCOREP_USER_REGION_BEGIN(handle_dl_input_allocate, "dl_input_allocate", SCOREP_USER_REGION_TYPE_COMMON);
             #endif
@@ -740,6 +908,245 @@ int main(int argc, char **argv) {
                 output[i] = -frame.data[i];
             }
         }
+
+#ifdef PHYDLL_DL_USE_TENSORFLOW
+        if (use_tf && meta_initialized && !used_model) {
+            // ---- input extraction (float32; same layout logic as torch) ----
+            input.resize(static_cast<size_t>(total_input_size));
+            std::fill(input.begin(), input.end(), 0.0f);
+            const int ndest = phydll_get_ndest();
+            long long batch_size = 0;
+            for (int i = 0; i < ndest; ++i) {
+                batch_size += rank_batch_sizes[i];
+            }
+
+            long long offset_so_far = 0;
+            long long src_rank_start = 0;
+            // per-source offsets into the flat input/output staging buffers
+            std::vector<long long> in_offsets(ndest + 1, 0);
+            std::vector<long long> out_offsets(ndest + 1, 0);
+            for (int i = 0; i < ndest; ++i) {
+                in_offsets[i + 1] = in_offsets[i] + rank_total_input[i];
+                out_offsets[i + 1] = out_offsets[i] + rank_total_output[i];
+            }
+            if (uniform_chunks) {
+                const long long phy_count = rank_phy_count[0];
+                const long long agg = runtime.field_size();
+                std::vector<long long> agg_offsets(ndest + 1, 0);
+                for (int i = 0; i < ndest; ++i) {
+                    agg_offsets[i + 1] = agg_offsets[i] + rank_field_sizes[i];
+                }
+                for (int i = 0; i < ndest; ++i) {
+                    const long long g_r = rank_field_sizes[i];
+                    for (long long f = 0; f < phy_count; ++f) {
+                        const long long src_base = f * agg + agg_offsets[i];
+                        const long long dst_base = in_offsets[i] + f * g_r;
+                        for (long long b = 0; b < g_r; ++b) {
+                            input[static_cast<size_t>(dst_base + b)] =
+                                static_cast<float>(frame.data[static_cast<size_t>(src_base + b)]);
+                        }
+                    }
+                }
+            } else {
+                const long long input_per_rank_used =
+                    static_cast<long long>(total_input_size) / batch_size;
+                for (int i = 0; i < ndest; ++i) {
+                    const long long rank_batch = rank_batch_sizes[i];
+                    for (long long s = 0; s < rank_batch; ++s) {
+                        const long long src_start = src_rank_start + s * input_per_rank_used;
+                        const long long dest_start = (offset_so_far + s) * input_per_rank_used;
+                        for (long long j = 0; j < input_per_rank_used; ++j) {
+                            input[static_cast<size_t>(dest_start + j)] =
+                                static_cast<float>(frame.data[static_cast<size_t>(src_start + j)]);
+                        }
+                    }
+                    offset_so_far += rank_batch;
+                    src_rank_start += rank_field_sizes[i];
+                }
+            }
+
+            // ---- shape-grouped forward ----
+            // Uneven domain splits give the sources different per-rank input
+            // shapes (e.g. 6x16x64 and 5x16x64), so a single rectangular
+            // batched tensor is impossible. Group the sources by their
+            // trailing shape and run one TF_SessionRun per group; the batch
+            // dimension stays dynamic.
+            struct TfGroup {
+                std::vector<int64_t> tail;   // trailing dims (D,H,W,...,C)
+                std::vector<int> sources;   // member source indices
+                int64_t per_sample_in = 0;
+                int64_t per_sample_out = 0;
+            };
+            static std::vector<TfGroup> tf_groups;
+            static bool tf_groups_ready = false;
+            if (!tf_groups_ready) {
+                std::map<std::vector<int64_t>, int> group_index;
+                for (int i = 0; i < ndest; ++i) {
+                    std::vector<int64_t> tail;
+                    int64_t per_sample_in = 1;
+                    const auto &shape = rank_input_shapes[i];
+                    if (shape.size() > 1) {
+                        for (size_t d = 1; d < shape.size(); ++d) {
+                            tail.push_back(shape[d]);
+                            per_sample_in *= shape[d];
+                        }
+                    } else {
+                        tail.push_back(rank_total_input[i] / std::max(1LL, rank_batch_sizes[i]));
+                        per_sample_in = tail.back();
+                    }
+                    auto it = group_index.find(tail);
+                    int g;
+                    if (it == group_index.end()) {
+                        g = static_cast<int>(tf_groups.size());
+                        group_index[tail] = g;
+                        TfGroup grp;
+                        grp.tail = tail;
+                        grp.per_sample_in = per_sample_in;
+                        grp.per_sample_out = rank_total_output[i] /
+                                             std::max(1LL, rank_batch_sizes[i]);
+                        tf_groups.push_back(grp);
+                    } else {
+                        g = it->second;
+                    }
+                    tf_groups[g].sources.push_back(i);
+                }
+                std::fprintf(stderr,
+                             "[PHYDLL:DL] TF shape groups: %zu (batched per group: ",
+                             tf_groups.size());
+                for (const auto &g : tf_groups) {
+                    std::fprintf(stderr, "%zu%s ", g.sources.size(),
+                                 (&g == &tf_groups.back()) ? "" : "+");
+                }
+                std::fprintf(stderr, ")\n");
+                tf_groups_ready = true;
+
+                // Warm up each shape group with a dummy run: the first
+                // SessionRun for a shape pays host-side cuDNN autotuning and
+                // PTX JIT (this TF build ships no sm_90 SASS), which can
+                // take minutes on a single core. Paying it here keeps it out
+                // of the coupling loop.
+                for (const auto &g : tf_groups) {
+                    const int64_t n = static_cast<int64_t>(g.sources.size());
+                    std::vector<float> warm_in(static_cast<size_t>(n * g.per_sample_in), 0.0f);
+                    std::vector<int64_t> wdims;
+                    wdims.push_back(n);
+                    for (const auto d : g.tail) {
+                        wdims.push_back(d);
+                    }
+                    TF_Tensor *win =
+                        TF_NewTensor(TF_FLOAT, wdims.data(), static_cast<int>(wdims.size()),
+                                    warm_in.data(), warm_in.size() * sizeof(float),
+                                    [](void *, size_t, void *) {}, nullptr);
+                    TF_Tensor *wout = nullptr;
+                    TF_Status *wstatus = TF_NewStatus();
+                    const auto t0 = std::chrono::steady_clock::now();
+                    TF_SessionRun(tf_session, nullptr, &tf_input_op, &win, 1,
+                                  &tf_output_op, &wout, 1, nullptr, 0, nullptr, wstatus);
+                    const double dt = std::chrono::duration<double>(
+                                           std::chrono::steady_clock::now() - t0)
+                                           .count();
+                    std::fprintf(stderr,
+                                 "[PHYDLL:DL] TF warmup (batch %lld): rc=%d in %.1fs\n",
+                                 (long long)n, TF_GetCode(wstatus), dt);
+                    TF_DeleteStatus(wstatus);
+                    if (win) TF_DeleteTensor(win);
+                    if (wout) TF_DeleteTensor(wout);
+                }
+            }
+
+            std::vector<float> out_flat(static_cast<size_t>(total_output_size), 0.0f);
+            std::vector<float> group_scratch;
+            for (const auto &g : tf_groups) {
+                const int64_t n = static_cast<int64_t>(g.sources.size());
+                group_scratch.resize(static_cast<size_t>(n * g.per_sample_in));
+                for (size_t m = 0; m < g.sources.size(); ++m) {
+                    const long long src = in_offsets[g.sources[m]] +
+                                          0; // batch_sizes are 1 in the uniform split case
+                    std::memcpy(group_scratch.data() + m * static_cast<size_t>(g.per_sample_in),
+                                input.data() + static_cast<size_t>(in_offsets[g.sources[m]]),
+                                static_cast<size_t>(g.per_sample_in) * sizeof(float));
+                }
+                std::vector<int64_t> dims;
+                dims.push_back(n);
+                for (const auto d : g.tail) {
+                    dims.push_back(d);
+                }
+                TF_Tensor *input_tensor =
+                    TF_NewTensor(TF_FLOAT, dims.data(), static_cast<int>(dims.size()),
+                                 group_scratch.data(),
+                                 static_cast<size_t>(n * g.per_sample_in) * sizeof(float),
+                                 [](void *, size_t, void *) {}, nullptr);
+                TF_Tensor *output_tensor = nullptr;
+                TF_Status *run_status = TF_NewStatus();
+                TF_SessionRun(tf_session, nullptr, &tf_input_op, &input_tensor, 1,
+                              &tf_output_op, &output_tensor, 1, nullptr, 0, nullptr, run_status);
+                if (TF_GetCode(run_status) != TF_OK) {
+                    std::fprintf(stderr, "[PHYDLL:DL] ERROR: TF_SessionRun failed: %s\n",
+                                 TF_Message(run_status));
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+                TF_DeleteStatus(run_status);
+
+                if (TF_TensorElementCount(output_tensor) != n * g.per_sample_out) {
+                    std::fprintf(stderr,
+                                 "[PHYDLL:DL] ERROR: TF group produced %lld elements, expected "
+                                 "%lld.\n",
+                                 (long long)TF_TensorElementCount(output_tensor),
+                                 (long long)(n * g.per_sample_out));
+                    MPI_Abort(MPI_COMM_WORLD, 1);
+                }
+                const float *out_ptr = static_cast<const float *>(TF_TensorData(output_tensor));
+                for (size_t m = 0; m < g.sources.size(); ++m) {
+                    std::memcpy(out_flat.data() + static_cast<size_t>(out_offsets[g.sources[m]]),
+                                out_ptr + m * static_cast<size_t>(g.per_sample_out),
+                                static_cast<size_t>(g.per_sample_out) * sizeof(float));
+                }
+                TF_DeleteTensor(input_tensor);
+                TF_DeleteTensor(output_tensor);
+            }
+            auto read_output = [&](long long idx) -> double {
+                return static_cast<double>(out_flat[static_cast<size_t>(idx)]);
+            };
+
+            // ---- output reorder (same layout logic as torch) ----
+            offset_so_far = 0;
+            long long dest_rank_start = 0;
+            if (uniform_chunks) {
+                const long long dl_count = runtime.dl_count();
+                const long long agg = runtime.field_size();
+                std::vector<long long> agg_offsets(ndest + 1, 0);
+                for (int i = 0; i < ndest; ++i) {
+                    agg_offsets[i + 1] = agg_offsets[i] + rank_field_sizes[i];
+                }
+                for (int i = 0; i < ndest; ++i) {
+                    const long long g_r = rank_field_sizes[i];
+                    for (long long f = 0; f < dl_count; ++f) {
+                        const long long src_base = out_offsets[i] + f * g_r;
+                        const long long dst_base = f * agg + agg_offsets[i];
+                        for (long long b = 0; b < g_r; ++b) {
+                            output[static_cast<size_t>(dst_base + b)] = read_output(src_base + b);
+                        }
+                    }
+                }
+            } else {
+                const long long outputs_per_rank_used =
+                    static_cast<long long>(total_output_size) / batch_size;
+                for (int i = 0; i < ndest; ++i) {
+                    const long long rank_batch = rank_batch_sizes[i];
+                    for (long long s = 0; s < rank_batch; ++s) {
+                        const long long dest_start = dest_rank_start + s * outputs_per_rank_used;
+                        const long long src_start = (offset_so_far + s) * outputs_per_rank_used;
+                        for (long long j = 0; j < outputs_per_rank_used; ++j) {
+                            output[static_cast<size_t>(dest_start + j)] = read_output(src_start + j);
+                        }
+                    }
+                    offset_so_far += rank_batch;
+                    dest_rank_start += rank_field_sizes[i];
+                }
+            }
+            used_model = true;
+        }
+#endif
 
         #ifdef USE_SCOREP
         if (profile_details) SCOREP_USER_REGION_BEGIN(handle_dl_send_output, "dl_send_output", SCOREP_USER_REGION_TYPE_COMMON);

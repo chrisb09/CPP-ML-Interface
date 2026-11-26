@@ -581,7 +581,11 @@ public:
         guarantee(socket_timeout >= -1, "socket_timeout cannot be less than -1");
         guarantee(model_timeout >= -1, "model_timeout cannot be less than -1");
 
-        guarantee((model_backend == "TF" || model_backend == "ONNX" || model_backend == "TFLITE" || model_backend == "TORCH") && (tf_input_labels.empty() && tf_output_labels.empty()), "tf_input_labels and tf_output_labels can only be specified for TF and TFLITE backends");
+        // Input/output labels are only meaningful for the TF and TFLITE
+        // backends (RedisAI AI.MODELSTORE INPUTS/OUTPUTS).
+        const bool labels_empty = tf_input_labels.empty() && tf_output_labels.empty();
+        guarantee(labels_empty || model_backend == "TF" || model_backend == "TFLITE",
+                  "tf_input_labels and tf_output_labels can only be specified for TF and TFLITE backends");
         guarantee(tf_input_labels.empty() == tf_output_labels.empty(), "tf_input_labels and tf_output_labels must be specified together for TF and TFLITE backends");
     }
 

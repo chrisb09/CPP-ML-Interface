@@ -75,7 +75,20 @@ void DlRuntime::initialize() {
     std::fprintf(stderr, "[PHYDLL:DL] runtime before phydll_init\n");
     std::fflush(stderr);
     phydll_init(const_cast<char*>("dl"));
-    MPI_Comm_dup(MPI_COMM_WORLD, &control_comm_);
+    // Control communicator for the readiness tokens. By default this is a
+    // dup of MPI_COMM_WORLD (private context, as in the original design —
+    // other couplings rely on this). MPMD integrations in which the solver
+    // ranks never join a world-collective dup (they live on the split PHY
+    // communicator and perform extra world collectives around PhyDLL's own
+    // split) must set PHYDLL_DL_DUP_CONTROL_COMM=0: the dup would deadlock
+    // there, and the point-to-point tokens work on the world directly.
+    control_comm_ = MPI_COMM_WORLD;
+    control_comm_owned_ = false;
+    const char *dup_env = std::getenv("PHYDLL_DL_DUP_CONTROL_COMM");
+    if (dup_env == nullptr || std::strcmp(dup_env, "0") != 0) {
+        MPI_Comm_dup(MPI_COMM_WORLD, &control_comm_);
+        control_comm_owned_ = true;
+    }
     std::fprintf(stderr, "[PHYDLL:DL] runtime after phydll_init\n");
     std::fflush(stderr);
     std::fprintf(stderr, "[PHYDLL:DL] runtime before phydll_define_dl count=%d\n", dl_count_);
@@ -194,7 +207,8 @@ void DlRuntime::send_output(const std::vector<double>& output) {
 }
 
 void DlRuntime::free_control_comm() {
-    if (control_comm_ != MPI_COMM_NULL) MPI_Comm_free(&control_comm_);
+    // control_comm_ aliases MPI_COMM_WORLD in MPMD mode; never free it.
+    if (control_comm_owned_) MPI_Comm_free(&control_comm_);
 }
 
 void DlRuntime::receive_fields() {

@@ -116,10 +116,20 @@ public:
     ~MLCouplingLibraryPhydll() override
     {
 #ifdef WITH_PHYDLL
-        if (phydll_initialized_)
+        if (phydll_external_)
+        {
+            if (control_comm_owned_)
+            {
+                MPI_Comm_free(&control_comm_);
+            }
+        }
+        else if (phydll_initialized_)
         {
             phydll_finalize();
-            MPI_Comm_free(&control_comm_);
+            if (control_comm_owned_)
+            {
+                MPI_Comm_free(&control_comm_);
+            }
         }
 #endif
     }
@@ -397,6 +407,8 @@ private:
     int dl_field_count_ = 1;      // fields this PHY rank expects back
     bool initialized_ = false;
     bool phydll_initialized_ = false;
+    bool phydll_external_ = false; // PhyDLL lifecycle owned by an integration shim
+    bool control_comm_owned_ = false; // whether we may free control_comm_
     bool metadata_sent_ = false;
     bool metadata_bcasted_ = false;
 
@@ -682,10 +694,31 @@ private:
             return;
         }
 
+        // Integration shims (e.g. the CIAO adapter) may own the PhyDLL
+        // lifecycle themselves: they perform the MPMD world split in the
+        // host solver's parallel_init, before this provider is constructed.
+        // When the flag is set, the provider neither initializes nor
+        // finalizes PhyDLL; it only uses the already-initialized state.
+        //
+        // NOTE: no MPI_Comm_dup(MPI_COMM_WORLD) here. In the MPMD split the
+        // DL ranks never join a collective on the world communicator, so a
+        // dup issued from the solver ranks would hang forever. The control
+        // channel only needs point-to-point readiness tokens, which work
+        // directly on the world communicator.
+        if (std::getenv("CMI_PHYDLL_ASSUME_INITIALIZED") != nullptr)
+        {
+            phydll_external_ = true;
+            phydll_initialized_ = true;
+            control_comm_ = MPI_COMM_WORLD;
+            control_comm_owned_ = false;
+            return;
+        }
+
         char mode[] = "physical";
         std::cerr << "[PHYDLL:PHY] before phydll_init" << std::endl;
         phydll_init(mode);
         MPI_Comm_dup(MPI_COMM_WORLD, &control_comm_);
+        control_comm_owned_ = true;
         std::cerr << "[PHYDLL:PHY] after phydll_init" << std::endl;
         phydll_initialized_ = true;
 #endif
