@@ -18,6 +18,7 @@ module ml_coupling_strategy_cmi
 
     use ml_coupling_strategy
     use iso_c_binding
+    use mpi
 
     implicit none
 
@@ -80,12 +81,17 @@ module ml_coupling_strategy_cmi
 
         type(c_ptr) :: handle = c_null_ptr
         integer :: strategy_id = 0
+        character(len=512) :: timing_file = ''
+        integer :: timing_step = 0
+        real(8) :: timing_last_coupling = 0.0d0
+        logical :: timing_first_row = .true.
 
         contains
 
         procedure :: ml_coupling_strategy_init
         procedure :: ml_coupling_strategy_inference
         procedure :: ml_coupling_strategy_finalize
+        procedure :: write_timing_row
 
     end type ml_coupling_strategy_cmi_t
 
@@ -185,6 +191,28 @@ module ml_coupling_strategy_cmi
             if (.not. c_associated(self%handle)) then
                 write(*,*) "ERROR in ml_coupling_strategy_cmi: cmi_ciao_create failed!"
             endif
+
+            ! Optional per-step timing CSV (h2-compatible schema), one file
+            ! per rank: <CMI_ML_TIMING_CSV>_rank<comm_rank>.csv
+            block
+                character(len=512) :: csv_base
+                integer :: rank_in_comm, rc, dot
+                call get_environment_variable("CMI_ML_TIMING_CSV", csv_base, status=err)
+                if (err == 0 .and. len_trim(csv_base) > 0) then
+                    call mpi_comm_rank(comm, rank_in_comm, rc)
+                    if (rc == 0 .and. rank_in_comm >= 0) then
+                        ! insert _rank<N> before .csv like the h2 path
+                        dot = index(trim(csv_base), '.csv', back=.true.)
+                        if (dot > 0) then
+                            write(self%timing_file, '(a,i0,a)') csv_base(1:dot-1)//'_rank', &
+                                rank_in_comm, '.csv'
+                        else
+                            write(self%timing_file, '(a,i0,a)') trim(csv_base)//'_rank', &
+                                rank_in_comm, '.csv'
+                        endif
+                    endif
+                endif
+            end block
         end subroutine ml_coupling_strategy_init
 
         subroutine ml_coupling_strategy_inference(self, input_fields, output_fields)
@@ -194,17 +222,56 @@ module ml_coupling_strategy_cmi
             real(8), dimension(:,:,:,:,:), intent(out), target, contiguous :: output_fields
 
             integer :: status
+            real(8) :: t_coupling_start, t_coupling_end
 
             if (.not. c_associated(self%handle)) then
                 write(*,*) "ERROR in ml_coupling_strategy_cmi: inference on invalid handle!"
                 return
             endif
 
+            if (len_trim(self%timing_file) > 0) call cpu_time(t_coupling_start)
+
             status = c_cmi_ciao_inference(self%handle, c_loc(input_fields), c_loc(output_fields))
+
+            if (len_trim(self%timing_file) > 0) then
+                call cpu_time(t_coupling_end)
+                self%timing_last_coupling = t_coupling_end - t_coupling_start
+                call self%write_timing_row(size(input_fields), size(output_fields))
+            endif
+
             if (status /= 0) then
                 write(*,*) "ERROR in ml_coupling_strategy_cmi: cmi_ciao_inference failed with status ", status
             endif
         end subroutine ml_coupling_strategy_inference
+
+        ! h2-compatible per-step timing CSV (CMI_ML_TIMING_CSV):
+        ! step,pack_s,coupling_s,unpack_s,samples,fields_in,fields_out
+        ! CIAO packs/unpacks inside the C shim (no separate pack/unpack
+        ! phases here), so pack_s/unpack_s are 0 and coupling_s carries the
+        ! full call duration. One file per MPI rank via the rank suffix.
+        subroutine write_timing_row(self, n_in, n_out)
+            class(ml_coupling_strategy_cmi_t), intent(inout) :: self
+            integer, intent(in) :: n_in, n_out
+
+            integer :: unit, ios
+            logical :: exists
+
+            if (len_trim(self%timing_file) == 0) return
+
+            inquire(file=trim(self%timing_file), exist=exists)
+            open(newunit=unit, file=trim(self%timing_file), status='unknown', &
+                 action='write', position='append', iostat=ios)
+            if (ios /= 0) return
+            if (.not. exists .or. self%timing_first_row) then
+                write(unit, '(a)') 'step,pack_s,coupling_s,unpack_s,samples,fields_in,fields_out'
+                self%timing_first_row = .false.
+            endif
+            self%timing_step = self%timing_step + 1
+            write(unit, '(i0,a,f0.9,a,f0.9,a,f0.9,a,i0,a,i0,a,i0)') &
+                self%timing_step, ',', 0.0d0, ',', self%timing_last_coupling, ',', 0.0d0, ',', &
+                n_in, ',', 0, ',', n_out
+            close(unit)
+        end subroutine write_timing_row
 
         subroutine ml_coupling_strategy_finalize(self)
             class(ml_coupling_strategy_cmi_t), intent(inout) :: self
