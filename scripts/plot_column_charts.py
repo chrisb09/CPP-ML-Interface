@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""v9 schema, new steady definition: all ML steps after the warm-up step
-(no percentile filtering) -- bars, whiskers, dots, stage means and
+"""v9 schema, new steady definition: all ML steps after the first TWO
+warm-up steps (no percentile filtering) -- bars, whiskers, dots, stage means and
 predictions all use the same population.
 
 - p2p (pred.) and collective are PAIRS under their tick (collective with
@@ -47,7 +47,7 @@ def steps(d):
     bystep = {}
     for f in _glob.glob(str(R / d / "ml_timing_rank*.csv")):
         for r in csv.DictReader(open(f)):
-            if int(r["step"]) >= 2:
+            if int(r["step"]) >= 3:
                 bystep.setdefault(int(r["step"]), []).append(
                     float(r["coupling_s"]) * 1e3)
     return [max(v) for k, v in sorted(bystep.items())]
@@ -77,7 +77,7 @@ def have(d):
     if not p.exists():
         return False
     try:
-        return any(int(r["step"]) >= 2
+        return any(int(r["step"]) >= 3
                    for r in csv.DictReader(open(p)))
     except (OSError, ValueError):
         return False
@@ -294,7 +294,8 @@ chart(
          "24c1g_aix_p2p_async_excl_credit1_bs2p21"),
     ],
     singles=[],
-    color_pairs=[],
+    color_pairs=[("phydll", "24c1g_phydll", "24c1g_phydll_ready",
+                  "#2a9d8f", "#e9c46a", "phydll default", "phydll readiness", False)],
     multis=[("smartsim", [
         ("24c1g_smartsim_bs2p21", "#C44E52", "smartsim", "default"),
         ("24c1g_smartsim_to10_bs2p21", "#d98c8c", "smartsim (batch timeout)", "t = 10 ms"),
@@ -315,14 +316,15 @@ chart(
           (sgn["out"], S_OUT, "output", None),
           (ovh_n, S_OVH, "overhead", "//")], False),
     ],
-    ylim=10200,
+    ylim=16500,
     caption=(
         "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ model: H2 manifold chemistry surrogate (modelType H2_ML)\n"
-        "bars/whiskers/dots: all ML steps after the warm-up step (mean, 95\\% CI, step order) "
+        "bars/whiskers/dots: all ML steps after the first two warm-up steps (mean, 95\\% CI, step order) "
         "$\\cdot$ (\\%) vs. collective without pipelining\n"
         "stacks: pipelined: input/forward/output + overhead (H2D/D2H overlap the forward); "
         "no pipelining: + H2D/D2H disjoint — the serialized D2H is the pipelining penalty\n"
-        "smartsim sub-labels: default (min = 24); t = 10 ms batch timeout"
+        "smartsim sub-labels: default (min = 24); t = 10 ms batch timeout $\\cdot$ "
+        "phydll 24c1g runs are NOT exclusive (24-core share of a 96-core node), unlike the AIx bars"
     ),
 )
 
@@ -371,7 +373,7 @@ chart(
     ylim=6600,
     caption=(
         "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ model: H2 manifold chemistry surrogate (modelType H2_ML)\n"
-        "bars/whiskers/dots: all ML steps after the warm-up step (mean, 95\\% CI, step order) "
+        "bars/whiskers/dots: all ML steps after the first two warm-up steps (mean, 95\\% CI, step order) "
         "$\\cdot$ (\\%) vs. collective without pipelining\n"
         "stacks: pipelined: input/forward/output + overhead (H2D/D2H overlap the forward); "
         "no pipelining: + H2D/D2H disjoint — the serialized D2H is the pipelining penalty\n"
@@ -428,7 +430,7 @@ chart(
     ylim=8200,
     caption=(
         "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ model: H2 manifold chemistry surrogate (modelType H2_ML)\n"
-        "bars/whiskers/dots: per-step maximum over ranks, all ML steps after the warm-up "
+        "bars/whiskers/dots: per-step maximum over ranks, all ML steps after the first two warm-up "
         "step (mean, 95\\% CI, step order) $\\cdot$ (\\%) vs. collective without pipelining\n"
         "stacks: pipelined: input/forward/output + overhead (H2D/D2H overlap the forward); "
         "no pipelining: + H2D/D2H disjoint — the serialized D2H is the pipelining penalty"
@@ -480,7 +482,7 @@ chart(
     ylim=12600,
     caption=(
         "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ model: H2 manifold chemistry surrogate (modelType H2_ML)\n"
-        "bars/whiskers/dots: per-step maximum over ranks, all ML steps after the warm-up "
+        "bars/whiskers/dots: per-step maximum over ranks, all ML steps after the first two warm-up "
         "step (mean, 95\\% CI, step order) $\\cdot$ (\\%) vs. collective without pipelining\n"
         "stacks: pipelined: input/forward/output + overhead (H2D/D2H overlap the forward); "
         "no pipelining: + H2D/D2H disjoint — the serialized D2H is the pipelining penalty\n"
