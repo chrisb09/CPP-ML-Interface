@@ -222,19 +222,26 @@ module ml_coupling_strategy_cmi
             real(8), dimension(:,:,:,:,:), intent(out), target, contiguous :: output_fields
 
             integer :: status
+            integer, save :: timing_clock_rate = 0, timing_clock_max
             real(8) :: t_coupling_start, t_coupling_end
+            integer(8) :: c_coupling_start, c_coupling_end
 
             if (.not. c_associated(self%handle)) then
                 write(*,*) "ERROR in ml_coupling_strategy_cmi: inference on invalid handle!"
                 return
             endif
 
-            if (len_trim(self%timing_file) > 0) call cpu_time(t_coupling_start)
+            if (len_trim(self%timing_file) > 0) then
+                if (timing_clock_rate == 0) call system_clock(count_rate=timing_clock_rate, count_max=timing_clock_max)
+                call system_clock(c_coupling_start)
+            endif
 
             status = c_cmi_ciao_inference(self%handle, c_loc(input_fields), c_loc(output_fields))
 
             if (len_trim(self%timing_file) > 0) then
-                call cpu_time(t_coupling_end)
+                call system_clock(c_coupling_end)
+                t_coupling_start = real(c_coupling_start, 8) / real(timing_clock_rate, 8)
+                t_coupling_end = real(c_coupling_end, 8) / real(timing_clock_rate, 8)
                 self%timing_last_coupling = t_coupling_end - t_coupling_start
                 call self%write_timing_row(size(input_fields), size(output_fields))
             endif
