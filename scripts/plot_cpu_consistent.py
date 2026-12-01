@@ -42,6 +42,7 @@ GiB = 1024 ** 3
 CONFIGS = [
     ("aix",            "AIx",                 "#4C72B0"),
     ("phydll",         "PhyDLL",              "#2a9d8f"),
+    ("phydll_yield",   "PhyDLL\n+ yield",     "#6cbfa6"),
     ("phydll_ready",   "PhyDLL\n+ readin.",   "#e9c46a"),
     ("smartsim_tpq96", "SmartSim\nTPQ 96",    "#C44E52"),
     ("smartsim_tpq48", "SmartSim\nTPQ 48",    "#d98c8c"),
@@ -114,11 +115,13 @@ def time_chart():
     ax.set_ylim(0, top * 1.22)
     ax.spines[["top", "right"]].set_visible(False)
     ax.text(0.0, -0.20,
+            "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ "
+            "model: H2 manifold chemistry surrogate (model_stateless.pt, modelType H2_ML)\n"
             "bars = mean $\\cdot$ whiskers = 95\\% CI $\\cdot$ dots = individual steps "
             "(max over ranks) after the first two warm-up steps\n"
-            "all configs: yield = 0, batch size $2^{21}$, model_stateless.pt, "
-            "serial sub-runs on the same exclusive node (job 6092756)",
-            transform=ax.transAxes, ha="left", va="top", fontsize=7.2, color="0.25")
+            "all configs: yield = 0, batch size $2^{21}$, serial sub-runs on "
+            "the same exclusive node (job 6092756)",
+            transform=ax.transAxes, ha="left", va="top", fontsize=7.0, color="0.25")
     fig.tight_layout()
     out = OUT / f"ml_step_cpu96_consistent.{FIG_FORMAT}"
     fig.savefig(out, dpi=200, format=FIG_FORMAT, bbox_inches="tight")
@@ -151,11 +154,13 @@ def mem_chart():
     ax.spines[["top", "right"]].set_visible(False)
     ax.set_ylim(0, 400)
     ax.text(0.0, -0.20,
+            "solver: reactiveMLFoam (OpenFOAM-based reacting flow) $\\cdot$ "
+            "model: H2 manifold chemistry surrogate (model_stateless.pt, modelType H2_ML)\n"
             "memory.current = whole cgroup envelope $\\cdot$ working set = anon+shmem "
             "(excludes reclaimable page cache)\n"
             "sampled every 2 s in a per-config window on the same exclusive node; "
             "node has 500 GiB, allocation --mem=480G (job 6092756)",
-            transform=ax.transAxes, ha="left", va="top", fontsize=7.2, color="0.25")
+            transform=ax.transAxes, ha="left", va="top", fontsize=7.0, color="0.25")
     fig.tight_layout()
     out = OUT / f"ml_memory_cpu96_consistent.{FIG_FORMAT}"
     fig.savefig(out, dpi=200, format=FIG_FORMAT, bbox_inches="tight")
