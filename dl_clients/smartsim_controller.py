@@ -44,6 +44,14 @@ def database_gpu_ids(db_count, launcher, het_group):
     """Use only runner-validated IDs or visibility from a provably local step."""
     raw = os.environ.get("SMARTSIM_DB_GPU_IDS")
     if raw is None:
+        # Node-exclusive pinning: when each DB is pinned to its own node via
+        # SMARTSIM_DB_NODELIST (+ SMARTSIM_PIN_DB_NODELIST), no per-shard mask
+        # is needed; every DB step simply inherits its node's full
+        # CUDA_VISIBLE_DEVICES (all GPUs of that node).
+        pinned_exclusive = (
+            os.environ.get("SMARTSIM_PIN_DB_NODELIST") == "1"
+            and os.environ.get("SMARTSIM_DB_NODELIST")
+        )
         # A CPU-side heterogeneous controller's visibility says nothing about
         # the GPU step. A single-node, non-heterogeneous allocation is local.
         same_node = (
@@ -53,6 +61,8 @@ def database_gpu_ids(db_count, launcher, het_group):
             and "SLURM_HET_SIZE" not in os.environ
             and "SLURM_JOB_NUM_NODES_HET_GROUP_0" not in os.environ
         )
+        if pinned_exclusive:
+            return None
         if het_group is not None or (launcher != "local" and not same_node):
             raise ValueError("SMARTSIM_DB_GPU_IDS is required for remote/heterogeneous DB steps")
         raw = os.environ.get("CUDA_VISIBLE_DEVICES", "")
@@ -165,7 +175,31 @@ def main() -> int:
         print("----------------------------------", flush=True)
 
     exp = Experiment(name=exp_name, launcher=launcher, exp_path=str(exp_path))
-    
+
+    # Optional DB node pinning for multi-node allocations where the DB must run
+    # on dedicated nodes (not the solver node). Env-gated so single-node runs are
+    # unaffected. Mirrors the proven mini_app 5-node recipe.
+    db_nodelist = os.environ.get("SMARTSIM_DB_NODELIST", "")
+    db_hosts = [h for h in db_nodelist.split(",") if h] if db_nodelist else []
+    pin_nodelist = os.environ.get("SMARTSIM_PIN_DB_NODELIST", "0") == "1"
+    db_exclude_node = os.environ.get("SMARTSIM_DB_EXCLUDE_NODE", "")
+
+    def _pin(db_obj, index):
+        if launcher != "slurm":
+            return
+        if db_hosts and pin_nodelist:
+            entities = list(db_obj.entities)
+            if len(entities) > 1:
+                # Multi-shard cluster: map each shard entity to its own host.
+                for i, entity in enumerate(entities):
+                    if i < len(db_hosts):
+                        entity.run_settings.run_args["nodelist"] = db_hosts[i]
+            elif index < len(db_hosts):
+                for entity in entities:
+                    entity.run_settings.run_args["nodelist"] = db_hosts[index]
+        elif db_exclude_node:
+            db_obj.set_run_arg("exclude", db_exclude_node)
+
     dbs = []
     bind_cpus = args.cpu_cores_per_node if args.cpu_cores_per_node > 0 else intra_threads
 
@@ -206,8 +240,14 @@ def main() -> int:
                 db_i.set_run_arg("exact", None)
                 if args.het_group and ("SLURM_HET_SIZE" in os.environ or "SLURM_JOB_NUM_NODES_HET_GROUP_0" in os.environ):
                     db_i.set_run_arg("het-group", args.het_group)
-            if not args.use_gpu and not args.use_default_cpu_settings and not args.no_cpu_bind:
+            # Pin the DB's CPU threads whenever we have a core budget, GPU or
+            # not: set_cpus only sets --cpus-per-task and is GPU-agnostic.  The
+            # old `not args.use_gpu` guard silently dropped the pin for GPU
+            # DBs, so their torch/network threads floated over the solver's
+            # cores (the 24c1g SmartSim step-to-step jitter).
+            if bind_cpus > 0 and not args.use_default_cpu_settings and not args.no_cpu_bind:
                 db_i.set_cpus(bind_cpus)
+            _pin(db_i, i)
             dbs.append(db_i)
     else:
         db_kwargs = {
@@ -230,8 +270,13 @@ def main() -> int:
             if args.het_group and ("SLURM_HET_SIZE" in os.environ or "SLURM_JOB_NUM_NODES_HET_GROUP_0" in os.environ):
                 db.set_run_arg("het-group", args.het_group)
 
-        # For single node multi-shard cluster, offset ports to avoid conflict
-        if args.db_nodes > 1 and launcher == "slurm":
+        # For a SINGLE-NODE multi-shard cluster, offset ports so the shards on
+        # the same host do not collide. In a multi-node cluster (shards pinned to
+        # dedicated hosts via SMARTSIM_DB_NODELIST) all shards must share one
+        # port: SmartSim's create_cluster builds the cartesian product
+        # hosts x ports, so per-host port offsets would produce bogus addresses.
+        multi_node_cluster = bool(db_hosts) and pin_nodelist and len(db_hosts) >= args.db_nodes
+        if args.db_nodes > 1 and launcher == "slurm" and not multi_node_cluster:
             for i, entity in enumerate(db.entities):
                 shard_port = port + i
                 entity.ports = [shard_port]
@@ -243,8 +288,11 @@ def main() -> int:
             # Deduplicate hostnames using picklable SingleNodeOrchestrator for create_cluster
             db.__class__ = SingleNodeOrchestrator
 
-        if not args.use_gpu and not args.use_default_cpu_settings and not args.no_cpu_bind:
+        # Pin the DB's CPU threads whenever we have a core budget, GPU or not
+        # (see the per-ml-node branch above; set_cpus is GPU-agnostic).
+        if bind_cpus > 0 and not args.use_default_cpu_settings and not args.no_cpu_bind:
             db.set_cpus(bind_cpus)
+        _pin(db, 0)
         dbs.append(db)
 
     if launcher == "slurm" and args.db_step_mem is not None:
