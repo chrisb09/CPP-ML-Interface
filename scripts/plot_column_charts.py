@@ -10,6 +10,7 @@ predictions all use the same population.
 - (%) vs. the collective without pipelining
 """
 import csv
+import os
 import statistics as st
 import sys
 from pathlib import Path
@@ -27,9 +28,9 @@ try:
 except ImportError:
     pass
 
-R = Path("/hpcwork/ro092286/cmi_workspace/results/h2_full")
+R = Path(os.environ.get("CMI_RESULTS_ROOT", "/hpcwork/ro092286/cmi_workspace/results/h2_full"))
 import os as _os
-OUT = Path("/hpcwork/ro092286/cmi_workspace/results/figures/h2_full")
+OUT = Path(os.environ.get("CMI_FIG_OUT", "/hpcwork/ro092286/cmi_workspace/results/figures/h2_full"))
 FIG_FORMAT = _os.environ.get("CMI_FIG_FORMAT", "png").lower().lstrip(".")
 if FIG_FORMAT not in ("png", "pdf", "svg", "pgf"):
     raise SystemExit(f"CMI_FIG_FORMAT must be png|pdf|svg|pgf, got {FIG_FORMAT!r}")
@@ -40,13 +41,18 @@ def _out_path(fname):
     return OUT / f"{stem}.{FIG_FORMAT}"
 
 
+# CSVs are read through cmiviz_io: loose run dirs as before, or, if a run's
+# CSVs were packed away (inode quota, see results/h2_full/README.md), straight
+# from <run>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io
+
+
 def steps(d):
     """Per-step ML step time: max over ranks (the solver waits for the
     slowest rank; rank0 alone understates the async variants)."""
-    import glob as _glob
     bystep = {}
-    for f in _glob.glob(str(R / d / "ml_timing_rank*.csv")):
-        for r in csv.DictReader(open(f)):
+    for f in cmiviz_io.glob_csvs(str(R / d), "ml_timing_rank*.csv"):
+        for r in csv.DictReader(cmiviz_io.open_csv(str(R / d), f)):
             if int(r["step"]) >= 3:
                 bystep.setdefault(int(r["step"]), []).append(
                     float(r["coupling_s"]) * 1e3)
@@ -62,7 +68,7 @@ def ci95(v):
 
 
 def stages(d, rank=0):
-    rows = [r for r in csv.DictReader(open(R / d / "aix_diagnostics" / f"aix_rank_{rank}.csv"))
+    rows = [r for r in csv.DictReader(cmiviz_io.open_csv(str(R / d), f"aix_diagnostics/aix_rank_{rank}.csv"))
             if r["is_controller"] == "1" and int(r["call"]) >= 2]
     s = lambda k: [float(r[k]) for r in rows]
     input_ = [(a + b) * 1e3 for a, b in zip(s("gather_arrival_wait_s"), s("gather_collective_s"))]
@@ -73,13 +79,12 @@ def stages(d, rank=0):
 
 
 def have(d):
-    p = R / d / "ml_timing_rank0.csv"
-    if not p.exists():
+    if not cmiviz_io.csv_exists(str(R / d), "ml_timing_rank0.csv"):
         return False
     try:
         return any(int(r["step"]) >= 3
-                   for r in csv.DictReader(open(p)))
-    except (OSError, ValueError):
+                   for r in csv.DictReader(cmiviz_io.open_csv(str(R / d), "ml_timing_rank0.csv")))
+    except (OSError, ValueError, KeyError):
         return False
 
 
@@ -274,8 +279,8 @@ def predictions(coll_dir, nopipe_dir, ranks_per_controller):
 
 
 # ================================================================ 24c1g
-COLL = "24c1g_aix_collective_excl_bs2p21"
-NOP = "24c1g_aix_collective_excl_bs2p21_nopipe"
+COLL = "24c1g_aix_collective_bind"
+NOP = "24c1g_aix_collective_nopipe_bind"
 sg, sgn = stages(COLL), stages(NOP)
 coll_mean, nop_mean = st.mean(steps(COLL)), st.mean(steps(NOP))
 ovh = coll_mean - (sg["input"] + sg["fwd"] + sg["out"])
@@ -286,19 +291,19 @@ chart(
     "ml_step_24c1g_bs2p21_exclusive_v11.png",
     "24c1g $\\cdot$ batch size $2^{21}$ $\\cdot$ exclusive nodes $\\cdot$ no Score-P",
     groups=[
-        ("sync", "24c1g_aix_p2p_full_excl_bs2p21",
-         "24c1g_aix_p2p_full_excl_credit1_bs2p21"),
-        ("funneled", "24c1g_aix_p2p_funneled_excl_bs2p21",
-         "24c1g_aix_p2p_funneled_excl_credit1_bs2p21"),
-        ("async", "24c1g_aix_p2p_async_excl_bs2p21",
-         "24c1g_aix_p2p_async_excl_credit1_bs2p21"),
+        ("sync", "24c1g_aix_p2p_full_bind",
+         "24c1g_aix_p2p_credit1_bind"),
+        ("funneled", "24c1g_aix_p2p_funneled_bind",
+         "24c1g_aix_p2p_funneled_c1_bind"),
+        ("async", "24c1g_aix_p2p_async_bind",
+         "24c1g_aix_p2p_async_c1_bind"),
     ],
     singles=[],
-    color_pairs=[("phydll", "24c1g_phydll", "24c1g_phydll_ready",
+    color_pairs=[("phydll", "24c1g_phydll_bind2", "24c1g_phydll_ready_bind",
                   "#2a9d8f", "#e9c46a", "phydll default", "phydll readiness", False)],
     multis=[("smartsim", [
-        ("24c1g_smartsim_bs2p21", "#C44E52", "smartsim", "default"),
-        ("24c1g_smartsim_to10_bs2p21", "#d98c8c", "smartsim (batch timeout)", "t = 10 ms"),
+        ("24c1g_smartsim_bind", "#C44E52", "smartsim", "default"),
+        ("24c1g_smartsim_to10_bind", "#d98c8c", "smartsim (batch timeout)", "t = 10 ms"),
     ])],
     pred_pair=[(pred_p, "#e0a356", "p2p predicted (pipelined)"),
                 (pred_n, "#8172B3", "p2p predicted (no pipelining)")],
@@ -324,7 +329,7 @@ chart(
         "stacks: pipelined: input/forward/output + overhead (H2D/D2H overlap the forward); "
         "no pipelining: + H2D/D2H disjoint — the serialized D2H is the pipelining penalty\n"
         "smartsim sub-labels: default (min = 24); t = 10 ms batch timeout $\\cdot$ "
-        "phydll 24c1g runs are NOT exclusive (24-core share of a 96-core node), unlike the AIx bars"
+        "all 24c1g bars: exclusive node, socket-pinned (24 cores + 1 GPU per socket), no Score-P"
     ),
 )
 

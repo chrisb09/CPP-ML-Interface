@@ -47,7 +47,7 @@ under `tmp/opencode/phydll-readiness`, not production builds or model data:
 
 ```bash
 source set_env_claix23_cuda12.4.sh
-source /hpcwork/ro092286/smartsim/python/smartsim_cpu/bin/activate
+source extern/python/smartsim_cpu/bin/activate
 python scripts/generate_registry.py tmp/opencode/phydll-readiness/generated_registry.hpp \
   MLCouplingLibrary,MLCouplingApplication,MLCouplingBehavior,MLCouplingNormalization \
   include/library/ml_coupling_library.hpp include/application/ml_coupling_application.hpp \
@@ -57,7 +57,7 @@ python scripts/generate_registry.py tmp/opencode/phydll-readiness/generated_regi
 cmake -S dl_clients -B tmp/opencode/phydll-readiness/config-client \
   -DCMAKE_C_COMPILER=mpicc -DCMAKE_CXX_COMPILER=mpicxx \
   -DPHYDLL_BUILD_DIR="$PWD/tmp/opencode/phydll-readiness/phydll" \
-  -DLIBTORCH_DIR=/hpcwork/ro092286/smartsim/python/smartsim_cpu/lib64/python3.9/site-packages/torch \
+  -DLIBTORCH_DIR="$PWD/extern/libtorch" \
   -DPHYDLL_TEST_CONFIG_DIR="$PWD/tmp/opencode/phydll-readiness" \
   -DPHYDLL_TEST_TOML_INCLUDE_DIR="$PWD/tmp/opencode/cmi-full-build/_deps/tomlplusplus-src/include" \
   -DPHYDLL_TEST_FAULT_CLIENT=ON
@@ -77,7 +77,7 @@ Submit the bounded CPU matrix with an existing writable results directory:
 export PHYDLL_TEST_PROJECT_ROOT="$PWD"
 export PHYDLL_TEST_BUILD_DIR="$PWD/tmp/opencode/phydll-readiness/config-client"
 export PHYDLL_TEST_PREFIX="$PWD/tmp/opencode/phydll-readiness/phydll"
-export PHYDLL_TEST_PYTHON_ENV=/hpcwork/ro092286/smartsim/python/smartsim_cpu/bin/activate
+export PHYDLL_TEST_PYTHON_ENV="$PWD/extern/python/smartsim_cpu/bin/activate"
 export PHYDLL_TEST_FAULTS=1
 sbatch --chdir="$PWD/tmp/opencode/phydll-readiness/final-results" \
   --output=smoke-%j.log test/phydll_mpmd/readiness_smoke.sbatch

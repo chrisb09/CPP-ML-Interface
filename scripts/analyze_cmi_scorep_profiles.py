@@ -34,6 +34,7 @@ from collections import defaultdict
 from typing import Dict, List, Tuple, Optional, Any, Set
 import numpy as np
 import pandas as pd
+import cmiviz_io  # packed-run CSV access (inode quota, see results/h2_full/README.md)
 
 # Headless matplotlib
 import matplotlib
@@ -149,8 +150,8 @@ def find_cube_dump() -> str:
     if cmd:
         return cmd
     known_paths = [
-        "/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface/tmp/opencode/scorep-8.4-papi72-install/bin/cube_dump",
-        "/hpcwork/ro092286/smartsim/CPP-ML-Interface/tmp/opencode/scorep-8.4-papi72-install/bin/cube_dump",
+        str(Path(__file__).resolve().parent.parent / "tmp/opencode/scorep-8.4-papi72-install/bin/cube_dump"),
+        "/hpcwork/ro092286/cmi_workspace/cmi/tmp/opencode/scorep-8.4-papi72-install/bin/cube_dump",
     ]
     for p in known_paths:
         if os.path.isfile(p) and os.access(p, os.X_OK):
@@ -1001,17 +1002,20 @@ def render_breakdown_bars(display_tree: DisplayTreeNode,
 # =============================================================================
 
 def parse_aix_p2p_timeline(timeline_dir: Path) -> pd.DataFrame:
-    csv_files = sorted(timeline_dir.glob("aix_p2p_timeline_rank_*.csv"))
+    # packed runs keep their CSVs in <run_dir>.csv.tar.gz (inode quota);
+    # cmiviz_io reads loose files as before, or the archive in RAM.
+    rundir = str(timeline_dir.parent)
+    csv_files = cmiviz_io.glob_csvs(rundir, f"{timeline_dir.name}/aix_p2p_timeline_rank_*.csv")
     if not csv_files:
         return pd.DataFrame()
 
     dfs = []
-    for f in csv_files:
+    for rel in csv_files:
         try:
-            df = pd.read_csv(f)
+            df = pd.read_csv(cmiviz_io.open_csv(rundir, rel))
             dfs.append(df)
         except Exception as e:
-            sys.stderr.write(f"[WARN] Error reading {f}: {e}\n")
+            sys.stderr.write(f"[WARN] Error reading {rel}: {e}\n")
 
     if not dfs:
         return pd.DataFrame()

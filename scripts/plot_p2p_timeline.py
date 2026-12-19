@@ -28,14 +28,21 @@ except ImportError:
     _HAS_TS = False
 
 
+# CSVs are read through cmiviz_io: loose files as before, or, if a run's
+# CSVs were packed away (inode quota, see results/h2_full/README.md), straight
+# from <run_dir>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io
+
+
 def read_collective_ref(diag_dir: Path):
     """Per-controller cumulative phase-end times (ms) of a collective run,
     averaged over the calls after warm-up (call >= 2):
     {world_rank: (gather_end, inference_end, scatter_end)}."""
     refs = {}
-    for path in sorted(diag_dir.glob("aix_rank_*.csv")):
+    rundir = str(diag_dir.parent)
+    for rel in cmiviz_io.glob_csvs(rundir, f"{diag_dir.name}/aix_rank_*.csv"):
         rows = []
-        with open(path) as f:
+        with cmiviz_io.open_csv(rundir, rel) as f:
             for row in csv.DictReader(f):
                 if int(row["is_controller"]) != 1 or int(row["call"]) < 2:
                     continue
@@ -51,17 +58,18 @@ def read_collective_ref(diag_dir: Path):
         gi = sum(r[0] for r in rows) / n
         fw = sum(r[1] for r in rows) / n
         so = sum(r[2] for r in rows) / n
-        rank = int(path.stem.split("_")[-1])
+        rank = int(Path(rel).stem.split("_")[-1])
         refs[rank] = (gi, gi + fw, gi + fw + so)
     return refs
 
 
 def read_events(directory: Path):
     events = []
-    paths = sorted(directory.glob("aix_p2p_timeline_rank_*.csv"))
-    paths += sorted(directory.glob("aix_p2p_solver_timeline_rank_*.csv"))
-    for path in paths:
-        with path.open(newline="") as stream:
+    rundir = str(directory.parent)
+    rels = cmiviz_io.glob_csvs(rundir, f"{directory.name}/aix_p2p_timeline_rank_*.csv")
+    rels += cmiviz_io.glob_csvs(rundir, f"{directory.name}/aix_p2p_solver_timeline_rank_*.csv")
+    for rel in rels:
+        with cmiviz_io.open_csv(rundir, rel) as stream:
             for row in csv.DictReader(stream):
                 for key in (
                     "step",

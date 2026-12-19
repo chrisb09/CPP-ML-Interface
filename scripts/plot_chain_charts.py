@@ -42,11 +42,16 @@ C_DEF, C_TO, C_CHAIN, C_PHY, C_PHYR = ("#C44E52", "#d98c8c", "#A0454A",
                                        "#2a9d8f", "#e9c46a")
 
 
+# CSVs are read through cmiviz_io: loose run dirs as before, or, if a run's
+# CSVs were packed away (inode quota, see results/h2_full/README.md), straight
+# from <run>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io
+
+
 def steps(d):
-    import glob as _glob
     bystep = {}
-    for f in _glob.glob(str(R / d / "ml_timing_rank*.csv")):
-        for r in csv.DictReader(open(f)):
+    for f in cmiviz_io.glob_csvs(str(R / d), "ml_timing_rank*.csv"):
+        for r in csv.DictReader(cmiviz_io.open_csv(str(R / d), f)):
             if int(r["step"]) >= 2:
                 bystep.setdefault(int(r["step"]), []).append(
                     float(r["coupling_s"]) * 1e3)
@@ -62,12 +67,12 @@ def ci95(v):
 
 
 def have(d):
-    p = R / d / "ml_timing_rank0.csv"
-    if not p.exists():
+    if not cmiviz_io.csv_exists(str(R / d), "ml_timing_rank0.csv"):
         return False
     try:
-        return any(int(r["step"]) >= 2 for r in csv.DictReader(open(p)))
-    except (OSError, ValueError):
+        return any(int(r["step"]) >= 2
+                   for r in csv.DictReader(cmiviz_io.open_csv(str(R / d), "ml_timing_rank0.csv")))
+    except (OSError, ValueError, KeyError):
         return False
 
 

@@ -52,12 +52,18 @@ def ci95(v):
     return t * st.stdev(v) / n ** 0.5
 
 
+# CSVs are read through cmiviz_io: loose run dirs as before, or, if a run's
+# CSVs were packed away (inode quota, see results/h2_full/README.md), straight
+# from <run>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io
+
+
 def steps(tag):
     """Per-step ML step time (ms): max over ranks, ML steps after warm-up."""
     by = {}
-    d = R / f"cpu96_phydll_2x2_{tag}_{VARIANT}"
-    for f in glob.glob(str(d / "ml_timing_rank*.csv")):
-        with open(f) as fh:
+    rundir = str(R / f"cpu96_phydll_2x2_{tag}_{VARIANT}")
+    for f in cmiviz_io.glob_csvs(rundir, "ml_timing_rank*.csv"):
+        with cmiviz_io.open_csv(rundir, f) as fh:
             for r in csv.DictReader(fh):
                 s = int(r["step"])
                 if s >= 2:

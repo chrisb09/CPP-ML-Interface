@@ -12,8 +12,8 @@
 
 set -euo pipefail
 
-PAPI_ROOT="/hpcwork/ro092286/smartsim/CPP-ML-Interface/tmp/opencode/papi-7.2.0-install"
-SCOREP_ROOT="/hpcwork/ro092286/smartsim/CPP-ML-Interface/tmp/opencode/scorep-8.4-papi72-install"
+PAPI_ROOT="/hpcwork/ro092286/cmi_workspace/cmi/tmp/opencode/papi-7.2.0-install"
+SCOREP_ROOT="/hpcwork/ro092286/cmi_workspace/cmi/tmp/opencode/scorep-8.4-papi72-install"
 WORKDIR="${SLURM_TMPDIR:-/tmp}/scorep_papi_720_${SLURM_JOB_ID}"
 
 source /opt/lmod/lmod/init/bash

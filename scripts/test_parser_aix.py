@@ -50,6 +50,5 @@ def test_parse(header_path):
 
 if __name__ == "__main__":
     header = "include/provider/ml_coupling_provider_aixelerator.hpp"
-    # Ensure we are in the right directory
-    os.chdir("/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface")
+    os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     test_parse(header)

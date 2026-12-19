@@ -49,12 +49,19 @@ CONFIGS = [
 ]
 
 
+# CSVs are read through cmiviz_io: loose run dirs as before, or, if a run's
+# CSVs were packed away (inode quota, see results/h2_full/README.md), straight
+# from <run>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io
+
+
 def steps(tag):
     """Per-step ML time = max over ranks (solver waits for slowest), steady =
     steps after the first two warm-up steps."""
     bystep = {}
-    for f in glob.glob(str(R / f"cpu96_consistent_{tag}" / "ml_timing_rank*.csv")):
-        for r in csv.DictReader(open(f)):
+    rundir = str(R / f"cpu96_consistent_{tag}")
+    for f in cmiviz_io.glob_csvs(rundir, "ml_timing_rank*.csv"):
+        for r in csv.DictReader(cmiviz_io.open_csv(rundir, f)):
             if int(r["step"]) >= 3:
                 bystep.setdefault(int(r["step"]), []).append(float(r["coupling_s"]) * 1e3)
     return [max(v) for _, v in sorted(bystep.items())]
@@ -83,7 +90,7 @@ def peak_mem(tag):
 
 
 def have(tag):
-    return (R / f"cpu96_consistent_{tag}" / "ml_timing_rank0.csv").exists()
+    return cmiviz_io.csv_exists(str(R / f"cpu96_consistent_{tag}"), "ml_timing_rank0.csv")
 
 
 # ---------------------------------------------------------------- time chart

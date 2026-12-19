@@ -41,6 +41,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import cmiviz_io  # packed-run CSV access (inode quota, see results/h2_full/README.md)
+
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
@@ -131,8 +133,11 @@ def parse_timeline_config(timeline_dir: Path, num_workgroups: int):
     the timeline CSVs' (workgroup_rank, is_controller) fields.
     """
     per_step = {}
-    for csv_path in sorted(timeline_dir.glob("aix_p2p_timeline_rank_*.csv")):
-        with csv_path.open(newline="") as stream:
+    # packed runs keep their CSVs in <run_dir>.csv.tar.gz (inode quota);
+    # cmiviz_io reads loose files as before, or the archive in RAM.
+    rundir = str(timeline_dir.parent)
+    for rel in cmiviz_io.glob_csvs(rundir, f"{timeline_dir.name}/aix_p2p_timeline_rank_*.csv"):
+        with cmiviz_io.open_csv(rundir, rel) as stream:
             for r in csv.DictReader(stream):
                 ev = r["event"]
                 if ev not in ("ml_step_start", "ml_step_end"):

@@ -46,6 +46,10 @@ from plot_p2p_timeline import (  # noqa: E402
     render_step,
     synchronize_step_clocks,
 )
+# CSVs are read through cmiviz_io: loose files as before, or, if a run's CSVs
+# were packed away (inode quota, see results/h2_full/README.md), straight from
+# <run_dir>.csv.tar.gz in RAM.  CMIVIZ_PREFER: auto (default)|dir|archive.
+import cmiviz_io  # noqa: E402
 
 try:
     import thesis_style as ts
@@ -76,8 +80,9 @@ COLL_COLOR = "#2a9d8f"
 def coll_stages(diag_dir: Path, call_index: int):
     """Per-controller stage durations (ms) for one collective inference call."""
     out = {}
-    for path in sorted(diag_dir.glob("aix_rank_*.csv")):
-        for row in csv.DictReader(path.open()):
+    rundir = str(diag_dir.parent)
+    for rel in cmiviz_io.glob_csvs(rundir, f"{diag_dir.name}/aix_rank_*.csv"):
+        for row in csv.DictReader(cmiviz_io.open_csv(rundir, rel)):
             if int(row["call"]) != call_index or row["is_controller"] != "1":
                 continue
             out[int(row["world_rank"])] = {
