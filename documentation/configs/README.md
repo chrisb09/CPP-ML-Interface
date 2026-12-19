@@ -156,6 +156,12 @@ simulation and model; it does not make Dummy runnable.
   `db_layout="shared"`; timeout options default to `-1`. Provisioning the
   database is external to TOML, and construction connects to it and loads the
   model.
+  For topology-aware GPU uploads, set `SMARTSIM_MPI_PUT_CHAINS_PER_GPU` to the
+  desired number of chains per Redis shard/GPU and pass the solver's
+  communicator as `library.upload_chain_comm_f` using `MPI_Comm_c2f` in the
+  programmatic overrides. All ranks in that communicator must construct the
+  provider with the same setting and enter the same inference calls. Set
+  `SMARTSIM_MPI_SEQUENTIAL_PUT=0` when using this mode.
 
 The backend templates are not runnable as shipped. Replace every
 `REPLACE_WITH_*` placeholder and satisfy the launch, model, and buffer contracts

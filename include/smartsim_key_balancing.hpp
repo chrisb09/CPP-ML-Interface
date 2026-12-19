@@ -1,12 +1,20 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <iterator>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#if defined(MPI_FOUND) || __has_include(<mpi.h>)
+#include <mpi.h>
+#include <numeric>
+#endif
 /**
  * @file smartsim_key_balancing.hpp
  * @brief Hash slot calculation and key distribution balancing for clustered SmartSim Redis backends.
@@ -162,3 +170,140 @@ private:
 };
 
 } // namespace mlcoupling::smartsim_key_balancing
+
+namespace mlcoupling::smartsim_upload_chains {
+
+struct Placement {
+    int host;          // Representative rank of the source host.
+    std::string shard; // Address of the destination Redis shard.
+    int gpu;           // GPU ordinal on that shard.
+};
+
+struct Link {
+    int previous = -1;
+    int next = -1;
+    int chain = -1;    // Index within this destination.
+    int position = 0;
+    int length = 1;
+};
+
+// Positions in placements are communicator ranks. Keep source-host neighbours
+// together within each destination. Rotate the first host across destinations
+// to spread the heads when there are fewer chains than source hosts.
+inline std::vector<Link> plan(const std::vector<Placement>& placements, int chains_per_gpu)
+{
+    if (chains_per_gpu < 1)
+        throw std::invalid_argument("SmartSim chains per GPU must be positive");
+
+    std::map<std::pair<std::string, int>, std::map<int, std::vector<int>>> destinations;
+    for (int rank = 0; rank < static_cast<int>(placements.size()); ++rank) {
+        const auto& p = placements[rank];
+        destinations[{p.shard, p.gpu}][p.host].push_back(rank);
+    }
+
+    std::vector<Link> links(placements.size());
+    std::size_t destination_index = 0;
+    for (const auto& destination : destinations) {
+        const auto& hosts = destination.second;
+        auto host = hosts.begin();
+        std::advance(host, destination_index++ % hosts.size());
+        std::vector<int> ordered;
+        for (std::size_t i = 0; i < hosts.size(); ++i) {
+            ordered.insert(ordered.end(), host->second.begin(), host->second.end());
+            if (++host == hosts.end())
+                host = hosts.begin();
+        }
+
+        const int size = static_cast<int>(ordered.size());
+        const int count = std::min(chains_per_gpu, size);
+        int first = 0;
+        for (int chain = 0; chain < count; ++chain) {
+            const int length = size / count + (chain < size % count ? 1 : 0);
+            for (int pos = 0; pos < length; ++pos) {
+                const int index = first + pos;
+                links[ordered[index]] = {pos == 0 ? -1 : ordered[index - 1],
+                                         pos + 1 == length ? -1 : ordered[index + 1],
+                                         chain, pos, length};
+            }
+            first += length;
+        }
+    }
+    return links;
+}
+
+#if defined(MPI_FOUND) || __has_include(<mpi.h>)
+class MpiChain {
+public:
+    MpiChain() = default;
+    MpiChain(const MpiChain&) = delete;
+    MpiChain& operator=(const MpiChain&) = delete;
+
+    ~MpiChain()
+    {
+        if (comm_ == MPI_COMM_NULL)
+            return;
+        int finalized = 0;
+        MPI_Finalized(&finalized);
+        if (!finalized)
+            MPI_Comm_free(&comm_);
+    }
+
+    void initialize(MPI_Comm app_comm, const std::string& shard, int gpu, int chains_per_gpu)
+    {
+        MPI_Comm_dup(app_comm, &comm_);
+        int rank = 0, size = 0;
+        MPI_Comm_rank(comm_, &rank);
+        MPI_Comm_size(comm_, &size);
+
+        MPI_Comm local = MPI_COMM_NULL;
+        MPI_Comm_split_type(comm_, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &local);
+        int host = rank;
+        MPI_Bcast(&host, 1, MPI_INT, 0, local);
+        MPI_Comm_free(&local);
+
+        const int local_info[] = {host, gpu, static_cast<int>(shard.size()), chains_per_gpu};
+        std::vector<int> info(4 * size);
+        MPI_Allgather(local_info, 4, MPI_INT, info.data(), 4, MPI_INT, comm_);
+        std::vector<int> counts(size), offsets(size);
+        for (int i = 0; i < size; ++i) {
+            if (info[4 * i + 3] != chains_per_gpu)
+                throw std::runtime_error("SmartSim chains per GPU differ across solver ranks");
+            counts[i] = info[4 * i + 2];
+        }
+        std::exclusive_scan(counts.begin(), counts.end(), offsets.begin(), 0);
+        std::vector<char> addresses(std::max(1, offsets.back() + counts.back()));
+        MPI_Allgatherv(shard.data(), local_info[2], MPI_CHAR, addresses.data(), counts.data(),
+                       offsets.data(), MPI_CHAR, comm_);
+
+        std::vector<Placement> placements;
+        placements.reserve(size);
+        for (int i = 0; i < size; ++i)
+            placements.push_back({info[4 * i], std::string(addresses.data() + offsets[i], counts[i]),
+                                  info[4 * i + 1]});
+        host_ = host;
+        link_ = plan(placements, chains_per_gpu)[rank];
+    }
+
+    int host() const noexcept { return host_; }
+    const Link& link() const noexcept { return link_; }
+
+    void wait() const
+    {
+        if (link_.previous >= 0)
+            MPI_Recv(nullptr, 0, MPI_BYTE, link_.previous, 0, comm_, MPI_STATUS_IGNORE);
+    }
+
+    void release() const
+    {
+        if (link_.next >= 0)
+            MPI_Send(static_cast<const void*>(nullptr), 0, MPI_BYTE, link_.next, 0, comm_);
+    }
+
+private:
+    MPI_Comm comm_ = MPI_COMM_NULL;
+    int host_ = -1;
+    Link link_;
+};
+#endif
+
+} // namespace mlcoupling::smartsim_upload_chains
