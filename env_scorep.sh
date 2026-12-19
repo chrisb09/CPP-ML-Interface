@@ -2,11 +2,13 @@
 
 CPPML_INTERFACE_DIR="${CMI_DIR:-${CPP_ML_DIR:-}}"
 if [[ -z "${CPPML_INTERFACE_DIR}" ]]; then
-  if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
-    CPPML_INTERFACE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -n "${ZSH_VERSION:-}" ]]; then
+    eval '_cmi_scorep_script="${(%):-%x}"'
   else
-    CPPML_INTERFACE_DIR="$(cd "$(dirname "$0")" && pwd)"
+    _cmi_scorep_script="${BASH_SOURCE[0]:-$0}"
   fi
+  CPPML_INTERFACE_DIR="$(cd -- "$(dirname -- "${_cmi_scorep_script}")" && pwd -P)"
+  unset _cmi_scorep_script
 fi
 
 PAPI_ROOT="${SMARTSIM_PAPI_ROOT:-${CPPML_INTERFACE_DIR}/tmp/opencode/papi-7.2.0-install}"

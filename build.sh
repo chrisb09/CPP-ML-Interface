@@ -57,7 +57,7 @@ if [ -d "${HOME}/.local/lib/python3.11/site-packages/clang/native" ]; then
     export LIBCLANG_PATH="${HOME}/.local/lib/python3.11/site-packages/clang/native"
     export LD_LIBRARY_PATH="${LIBCLANG_PATH}:${LD_LIBRARY_PATH:-}"
 fi
-USER_PYTHON_ENV="${PWD}/extern/python/smartsim_cuda-12"
+USER_PYTHON_ENV="${SCRIPT_DIR}/extern/python/smartsim_cuda-12"
 USER_PYTHON="$USER_PYTHON_ENV/bin/python"
 CUDA_ROOT="/cvmfs/software.hpc.rwth.de/Linux/RH9/x86_64/intel/sapphirerapids/software/CUDA/12.4.0"
 
@@ -81,7 +81,7 @@ export LIBRARY_PATH="$CUDA_ROOT/extras/CUPTI/lib64:$CUDA_ROOT/lib64:$LIBRARY_PAT
 export PATH="$CUDA_ROOT/bin:$PATH"
 
 # configure
-cmake -S . -B build \
+cmake -S "${SCRIPT_DIR}" -B "${SCRIPT_DIR}/build" \
 	-DCMAKE_BUILD_TYPE=Debug \
 	-DCMAKE_C_COMPILER="$CC" \
 	-DCMAKE_CXX_COMPILER="$CXX" \
@@ -109,18 +109,18 @@ cmake -S . -B build \
 # build (generator-agnostic; passes -j to underlying tool)
 build_jobs="${SLURM_CPUS_ON_NODE:-8}"
 echo "Building with -j${build_jobs} parallel jobs..."
-cmake --build build -j ${build_jobs} || { echo "Build failed"; exit 1; }
+cmake --build "${SCRIPT_DIR}/build" -j ${build_jobs} || { echo "Build failed"; exit 1; }
 
 # run tests if requested
 if [ "$mode" = "test" ]; then
     # Ensure bundled GCC 13 runtime libs are on the path
-    . ./env.sh
+    . "${SCRIPT_DIR}/env.sh"
 
     echo ""
     echo "=== Running tests ==="
     if [ -n "$test_filter" ]; then
-        ctest --test-dir build --output-on-failure -R "$test_filter"
+        ctest --test-dir "${SCRIPT_DIR}/build" --output-on-failure -R "$test_filter"
     else
-        ctest --test-dir build --output-on-failure
+        ctest --test-dir "${SCRIPT_DIR}/build" --output-on-failure
     fi
 fi

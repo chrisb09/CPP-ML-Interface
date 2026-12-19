@@ -4,7 +4,7 @@ script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 cd "${script_dir}/extern/phydll"
 
-py_env="${PHYDLL_PYTHON_ENV:-${SMARTSIM_PYTHON_ENV:-/hpcwork/${USER}/smartsim/python/smartsim_cpu/bin/activate}}"
+py_env="${PHYDLL_PYTHON_ENV:-${SMARTSIM_PYTHON_ENV:-${script_dir}/extern/python/smartsim_cpu/bin/activate}}"
 if [ -f "${py_env}" ]; then
     echo "Activating PhyDLL Python environment: ${py_env}"
     source "${py_env}"

@@ -1,89 +1,198 @@
 #!/usr/bin/env bash
 
-# Script dir
-SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
-SCRIPT_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-
-# Set temporary directory to writable location to avoid /tmp issues with CUDA.
-export TMPDIR="${SCRIPT_DIR}/tmp"
-mkdir -p "$TMPDIR"
-
-. "${SCRIPT_DIR}/set_env_claix23_cuda12.4.sh"
-
-if [ "${SMARTSIM_BUILD_SCOREP:-0}" = "1" ]; then
-    echo "SMARTSIM_BUILD_SCOREP=1: bootstrapping local PAPI and Score-P..."
-    "${SCRIPT_DIR}/build_scorep.sh"
-fi
-
-EXTERN_RUNTIME_ROOT="/home/thes2181/python"
-DEFAULT_RUNTIME_ROOT="${SCRIPT_DIR}/extern/python"
-
-if [ -n "${SMARTSIM_EXTERN_LIBTORCH_ROOT:-}" ]; then
-    EXTERN_LIBTORCH_ROOT="${SMARTSIM_EXTERN_LIBTORCH_ROOT}"
-elif [ -d "/home/thes2181/libtorch" ] && [ -f "/home/thes2181/libtorch/lib/libtorch.so" ]; then
-    EXTERN_LIBTORCH_ROOT="/home/thes2181/libtorch"
-elif [ -d "${SCRIPT_DIR}/../../smartsim/CPP-ML-Interface/extern/libtorch" ] && [ -f "${SCRIPT_DIR}/../../smartsim/CPP-ML-Interface/extern/libtorch/lib/libtorch.so" ]; then
-    EXTERN_LIBTORCH_ROOT="$(realpath "${SCRIPT_DIR}/../../smartsim/CPP-ML-Interface/extern/libtorch")"
-elif [ -d "/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface/extern/libtorch" ] && [ -f "/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface/extern/libtorch/lib/libtorch.so" ]; then
-    EXTERN_LIBTORCH_ROOT="/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface/extern/libtorch"
+if [ -n "${ZSH_VERSION:-}" ]; then
+    eval '_CMI_INSTALL_PATH="${(%):-%x}"'
+    case "${ZSH_EVAL_CONTEXT:-}" in
+        *:file*) _CMI_SOURCED=1 ;;
+        *) _CMI_SOURCED=0 ;;
+    esac
 else
-    EXTERN_LIBTORCH_ROOT="/home/thes2181/libtorch"
+    _CMI_INSTALL_PATH="${BASH_SOURCE[0]:-$0}"
+    if [ "${BASH_SOURCE[0]:-}" != "${0:-}" ]; then
+        _CMI_SOURCED=1
+    else
+        _CMI_SOURCED=0
+    fi
 fi
-CREATE_LIBTORCH_SYMLINK=1
-FORCE_LIBTORCH_SYMLINK="${SMARTSIM_FORCE_LIBTORCH_SYMLINK:-0}"
+SCRIPT_DIR="$(cd -- "$(dirname -- "${_CMI_INSTALL_PATH}")" && pwd -P)"
+_CMI_CALLER_PWD="${PWD}"
 
-SMARTREDIS_DIR="${SCRIPT_DIR}/extern/SmartRedis"
+_cmi_runtime_site_packages() {
+    local env_dir="$1"
+    if [ -d "${env_dir}/lib/python3.9/site-packages" ]; then
+        printf '%s\n' "${env_dir}/lib/python3.9/site-packages"
+    elif [ -d "${env_dir}/lib64/python3.9/site-packages" ]; then
+        printf '%s\n' "${env_dir}/lib64/python3.9/site-packages"
+    else
+        return 1
+    fi
+}
 
-LIBTORCH_DIR_DEFAULT="${SCRIPT_DIR}/extern/libtorch"
-LIBTORCH_DIR="${SMARTSIM_LIBTORCH_DIR:-$LIBTORCH_DIR_DEFAULT}"
-LIBTORCH_VERSION="${SMARTSIM_LIBTORCH_VERSION:-2.4.0}"
-LIBTORCH_ARCH="${SMARTSIM_LIBTORCH_ARCH:-cu124}"
+_cmi_runtime_ready() {
+    local env_dir="$1"
+    local device="${2:-}"
+    local site_packages
+    [ -x "${env_dir}/bin/python" ] || return 1
+    [ -f "${env_dir}/bin/smart" ] || return 1
+    [ -f "${env_dir}/runtime_libs/libstdc++.so.6" ] || return 1
+    [ -f "${env_dir}/runtime_libs/libgcc_s.so.1" ] || return 1
+    site_packages="$(_cmi_runtime_site_packages "${env_dir}")" || return 1
+    [ -f "${site_packages}/smartsim/_core/bin/redis-server" ] || return 1
+    [ -f "${site_packages}/smartsim/_core/lib/redisai.so" ] || return 1
+    [ -f "${site_packages}/smartsim/_core/lib/backends/redisai_torch/redisai_torch.so" ] || return 1
+    if [ "${device}" = "cuda-12" ]; then
+        [ -d "${site_packages}/torch" ] || return 1
+    fi
+    return 0
+}
 
-RUNTIME_ROOT="${SMARTSIM_RUNTIME_ROOT:-$DEFAULT_RUNTIME_ROOT}"
+_cmi_runtime_importable() {
+    local env_dir="$1"
+    timeout 30 "${env_dir}/bin/python" -c "import smartsim" >/dev/null 2>&1
+}
 
-RUNTIME_TAR_DIR="${SMARTSIM_RUNTIME_TAR_DIR:-$RUNTIME_ROOT}"
-CREATE_RUNTIME_TARS="${SMARTSIM_CREATE_RUNTIME_TARS:-1}"
-CREATE_RUNTIME_SYMLINK="${SMARTSIM_CREATE_RUNTIME_SYMLINK:-1}"
-FORCE_RUNTIME_TAR_REBUILD="${SMARTSIM_FORCE_RUNTIME_TAR_REBUILD:-0}"
-VERIFY_RUNTIME_TAR_FRESHNESS="${SMARTSIM_VERIFY_RUNTIME_TAR_FRESHNESS:-0}"
+_cmi_find_runtime_tar() {
+    local device="$1"
+    local candidate
+    for candidate in "${RUNTIME_TAR_SOURCE_DIR}/smartsim_${device}.tar" "${RUNTIME_ROOT}/smartsim_${device}.tar"; do
+        if [ -f "${candidate}" ]; then
+            printf '%s\n' "${candidate}"
+            return 0
+        fi
+    done
+    return 1
+}
 
-RUNTIME_LIBSTDCPP_GCCCORE_VERSION="${SMARTSIM_RUNTIME_LIBSTDCPP_GCCCORE_VERSION:-13.2.0}"
-RUNTIME_LIBSTDCPP_SOURCE="/cvmfs/software.hpc.rwth.de/Linux/RH9/x86_64/intel/sapphirerapids/software/GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION}/lib64/libstdc++.so.6"
-RUNTIME_LIBGCC_SOURCE="/cvmfs/software.hpc.rwth.de/Linux/RH9/x86_64/intel/sapphirerapids/software/GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION}/lib64/libgcc_s.so.1"
+_cmi_sanitize_venv() {
+    local env_dir="$1"
+    local old_prefix target py_bin
+    [ -d "${env_dir}" ] || return 1
+    if [ -f "${env_dir}/pyvenv.cfg" ]; then
+        if grep -q '^home = ' "${env_dir}/pyvenv.cfg"; then
+            sed -i 's|^home = .*|home = /usr/bin|' "${env_dir}/pyvenv.cfg"
+        else
+            printf 'home = /usr/bin\n' >> "${env_dir}/pyvenv.cfg"
+        fi
+    fi
+    py_bin="/usr/bin/python3.9"
+    if [ ! -x "${py_bin}" ]; then
+        py_bin="$(command -v python3 2>/dev/null || true)"
+    fi
+    [ -n "${py_bin}" ] || return 1
+    if [ -d "${env_dir}/bin" ]; then
+        for target in python python3 python3.9; do
+            rm -f "${env_dir}/bin/${target}"
+            ln -s "${py_bin}" "${env_dir}/bin/${target}"
+        done
+        for old_prefix in "/hpcwork/ro092286/smartsim/CPP-ML-Interface/extern/python" "/rwthfs/rz/cluster/hpcwork/ro092286/smartsim/CPP-ML-Interface/extern/python"; do
+            find "${env_dir}/bin" -maxdepth 1 -type l -lname "${old_prefix}/*" 2>/dev/null | while IFS= read -r _link; do
+                _target="$(readlink "$_link")"
+                _new_target="${RUNTIME_ROOT}${_target#${old_prefix}}"
+                rm -f "$_link"
+                ln -s "${_new_target}" "$_link"
+            done
+            find "${env_dir}/bin" -maxdepth 1 -type f -print0 2>/dev/null | xargs -0 -r grep -IlZ "${old_prefix}" 2>/dev/null | xargs -0 -r sed -i "s|${old_prefix}|${RUNTIME_ROOT}|g"
+            find "${env_dir}/lib" -maxdepth 4 -type f \( -name '*.pth' -o -name 'direct_url.json' \) -print0 2>/dev/null | xargs -0 -r grep -IlZ "${old_prefix}" 2>/dev/null | xargs -0 -r sed -i "s|${old_prefix}|${RUNTIME_ROOT}|g"
+        done
+    fi
+    [ -x "${env_dir}/bin/python" ] || return 1
+    return 0
+}
 
-if [ ! -d "$RUNTIME_ROOT" ]; then
-    mkdir -p "$RUNTIME_ROOT" 2>/dev/null || true
-fi
-if [ ! -w "$RUNTIME_ROOT" ]; then
-    echo "Warning: runtime root '$RUNTIME_ROOT' is not writable. Falling back to '${PWD}/python'."
-    RUNTIME_ROOT="${PWD}/python"
+_cmi_prepare_runtime_from_tar() {
+    local device="$1"
+    local python_env="$2"
+    local tar_path
+    local tmp_dir
+    if [ -d "${python_env}" ] && _cmi_runtime_ready "${python_env}" "${device}"; then
+        return 0
+    fi
+    tar_path="$(_cmi_find_runtime_tar "${device}")" || return 2
+    echo "Extracting SmartSim runtime for '${device}' from ${tar_path}..."
+    mkdir -p "${RUNTIME_ROOT}" || return 1
+    tmp_dir="$(mktemp -d "${RUNTIME_ROOT}/.smartsim_${device}.XXXXXX")" || return 1
+    if ! tar --no-same-owner -xf "${tar_path}" -C "${tmp_dir}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    if [ ! -d "${tmp_dir}/smartsim_${device}" ]; then
+        echo "Extracted runtime tar ${tar_path} does not contain smartsim_${device}/" >&2
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    if [ -e "${python_env}" ] || [ -L "${python_env}" ]; then
+        rm -rf "${python_env}" || { rm -rf "${tmp_dir}"; return 1; }
+    fi
+    if ! mv "${tmp_dir}/smartsim_${device}" "${python_env}"; then
+        rm -rf "${tmp_dir}"
+        return 1
+    fi
+    rm -rf "${tmp_dir}"
+    _cmi_sanitize_venv "${python_env}" || return 1
+    _cmi_runtime_ready "${python_env}" "${device}" || return 1
+    _cmi_runtime_importable "${python_env}" || return 1
+    return 0
+}
+
+_cmi_install_main() {
+    if [ -n "${ZSH_VERSION:-}" ]; then
+        setopt localoptions shwordsplit
+    fi
+
+    # Set temporary directory to writable location to avoid /tmp issues with CUDA.
+    export TMPDIR="${SCRIPT_DIR}/tmp"
+    mkdir -p "$TMPDIR" || return 1
+
+    . "${SCRIPT_DIR}/set_env_claix23_cuda12.4.sh" || return 1
+
+    if [ "${SMARTSIM_BUILD_SCOREP:-0}" = "1" ]; then
+        echo "SMARTSIM_BUILD_SCOREP=1: bootstrapping local PAPI and Score-P..."
+        "${SCRIPT_DIR}/build_scorep.sh" || return 1
+    fi
+
+    EXTERN_LIBTORCH_ROOT=""
+    if [ -n "${SMARTSIM_EXTERN_LIBTORCH_ROOT:-}" ]; then
+        EXTERN_LIBTORCH_ROOT="${SMARTSIM_EXTERN_LIBTORCH_ROOT}"
+    elif [ -d "${SCRIPT_DIR}/extern/libtorch" ] && [ -f "${SCRIPT_DIR}/extern/libtorch/lib/libtorch.so" ]; then
+        EXTERN_LIBTORCH_ROOT="${SCRIPT_DIR}/extern/libtorch"
+    elif [ -d "${SCRIPT_DIR}/../env/extern/libtorch" ] && [ -f "${SCRIPT_DIR}/../env/extern/libtorch/lib/libtorch.so" ]; then
+        EXTERN_LIBTORCH_ROOT="$(cd -- "${SCRIPT_DIR}/../env/extern/libtorch" && pwd -P)"
+    fi
+    CREATE_LIBTORCH_SYMLINK=1
+    FORCE_LIBTORCH_SYMLINK="${SMARTSIM_FORCE_LIBTORCH_SYMLINK:-0}"
+
+    SMARTREDIS_DIR="${SCRIPT_DIR}/extern/SmartRedis"
+
+    LIBTORCH_DIR_DEFAULT="${SCRIPT_DIR}/extern/libtorch"
+    LIBTORCH_DIR="${SMARTSIM_LIBTORCH_DIR:-$LIBTORCH_DIR_DEFAULT}"
+    LIBTORCH_VERSION="${SMARTSIM_LIBTORCH_VERSION:-2.4.0}"
+    LIBTORCH_ARCH="${SMARTSIM_LIBTORCH_ARCH:-cu124}"
+
+    RUNTIME_ROOT="${SMARTSIM_RUNTIME_ROOT:-${SCRIPT_DIR}/extern/python}"
+    RUNTIME_TAR_SOURCE_DIR="${SMARTSIM_RUNTIME_TAR_SOURCE_DIR:-/work/ro092286/python}"
     RUNTIME_TAR_DIR="${SMARTSIM_RUNTIME_TAR_DIR:-$RUNTIME_ROOT}"
-    mkdir -p "$RUNTIME_ROOT"
-fi
+    CREATE_RUNTIME_TARS="${SMARTSIM_CREATE_RUNTIME_TARS:-0}"
+    FORCE_RUNTIME_TAR_REBUILD="${SMARTSIM_FORCE_RUNTIME_TAR_REBUILD:-0}"
+    VERIFY_RUNTIME_TAR_FRESHNESS="${SMARTSIM_VERIFY_RUNTIME_TAR_FRESHNESS:-0}"
+    FORCE_INSTALL="${SMARTSIM_FORCE_INSTALL:-0}"
 
-mkdir -p "$RUNTIME_TAR_DIR"
-echo "Using SmartSim runtime root: $RUNTIME_ROOT"
-echo "Using SmartSim runtime tar dir: $RUNTIME_TAR_DIR"
+    RUNTIME_LIBSTDCPP_GCCCORE_VERSION="${SMARTSIM_RUNTIME_LIBSTDCPP_GCCCORE_VERSION:-13.2.0}"
+    RUNTIME_LIBSTDCPP_SOURCE="/cvmfs/software.hpc.rwth.de/Linux/RH9/x86_64/intel/sapphirerapids/software/GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION}/lib64/libstdc++.so.6"
+    RUNTIME_LIBGCC_SOURCE="/cvmfs/software.hpc.rwth.de/Linux/RH9/x86_64/intel/sapphirerapids/software/GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION}/lib64/libgcc_s.so.1"
 
-if [ "$CREATE_RUNTIME_SYMLINK" = "1" ]; then
-    if [ -L "${RUNTIME_ROOT}" ] && [ ! -e "${RUNTIME_ROOT}" ]; then
-        echo "Removing dangling runtime symlink: ${RUNTIME_ROOT}"
-        rm -f "${RUNTIME_ROOT}"
-        if [ -n "$EXTERN_RUNTIME_ROOT" ] && [ -d "$EXTERN_RUNTIME_ROOT" ]; then
-            ln -snf "$EXTERN_RUNTIME_ROOT" "${RUNTIME_ROOT}" 2>/dev/null || true
-        else
-            echo "External runtime root missing; creating local directory: ${RUNTIME_ROOT}"
-            mkdir -p "${RUNTIME_ROOT}"
-        fi
+    if [ ! -d "$RUNTIME_ROOT" ]; then
+        mkdir -p "$RUNTIME_ROOT" || { echo "ERROR: failed to create runtime root '$RUNTIME_ROOT'" >&2; return 1; }
     fi
-    if [ ! -L "${RUNTIME_ROOT}" ]; then
-        if [ -d "${RUNTIME_ROOT}" ]; then
-            echo "Keeping existing '${RUNTIME_ROOT}' directory (not replacing with symlink)."
-        else
-            ln -snf "$EXTERN_RUNTIME_ROOT" "${RUNTIME_ROOT}" 2>/dev/null || true
-        fi
+    if [ ! -w "$RUNTIME_ROOT" ]; then
+        echo "ERROR: runtime root '$RUNTIME_ROOT' is not writable" >&2
+        return 1
     fi
-fi
+    if [ "$CREATE_RUNTIME_TARS" = "1" ]; then
+        mkdir -p "$RUNTIME_TAR_DIR" || { echo "ERROR: failed to create runtime tar dir '$RUNTIME_TAR_DIR'" >&2; return 1; }
+    fi
+
+    echo "Using SmartSim runtime root: $RUNTIME_ROOT"
+    echo "Using SmartSim runtime tar source: $RUNTIME_TAR_SOURCE_DIR"
 
 if [ "$CREATE_LIBTORCH_SYMLINK" = "1" ] && [ -n "$EXTERN_LIBTORCH_ROOT" ]; then
     if [ ! -L "$LIBTORCH_DIR" ]; then
@@ -140,12 +249,12 @@ if [ "$libtorch_ready" = false ]; then
         else
             echo "Failed to move libtorch into $LIBTORCH_DIR"
             rm -rf "$tmp_dir"
-            exit 1
+            return 1
         fi
     else
         echo "Failed to unpack libtorch from $libtorch_url"
         rm -rf "$tmp_dir"
-        exit 1
+        return 1
     fi
     rm -rf "$tmp_dir"
 else
@@ -204,16 +313,28 @@ for device in $devices; do
 
     echo "Install location: $python_env"
 
-    base_dir="${PWD}/"
+    base_dir="${SCRIPT_DIR}/"
 
     echo "Base directory for SmartSim installation: $base_dir"
 
     env_created=false
     runtime_changed=false
+    if [ "$FORCE_INSTALL" = "1" ]; then
+        runtime_changed=true
+    fi
+
+    if [ ! -d "$python_env" ] || ! _cmi_runtime_ready "$python_env" "$device"; then
+        if _cmi_find_runtime_tar "$device" >/dev/null 2>&1; then
+            _cmi_prepare_runtime_from_tar "${device}" "${python_env}" || {
+                echo "ERROR: failed to prepare runtime for '${device}' from tar" >&2
+                return 1
+            }
+        fi
+    fi
 
     if [ ! -d "$python_env" ]; then
         echo "Creating Python virtual environment at $python_env"
-        python -m venv $python_env
+        python -m venv "$python_env" || { echo "ERROR: failed to create virtual environment at $python_env" >&2; return 1; }
         env_created=true
         runtime_changed=true
     else
@@ -221,11 +342,13 @@ for device in $devices; do
     fi
 
     # Check if virtual environment is already activated and it's the correct one
-    if [ -z "${VIRTUAL_ENV:-}" ] || [ "${VIRTUAL_ENV:-}" != "$(realpath "$python_env")" ]; then
+    if [ -z "${VIRTUAL_ENV:-}" ] || [ "$(realpath "${VIRTUAL_ENV:-}")" != "$(realpath "$python_env")" ]; then
         # Check if device is the last in the list, only activate virtual environment if it's the last device to avoid activating multiple virtual environments in the same shell session
         if [ "$device" = "${devices##* }" ] || [ "$env_created" = true ]; then
             echo "Activating Python virtual environment for device: $device"
-            . "$python_env/bin/activate"
+            export VIRTUAL_ENV="$(realpath "$python_env")"
+            export PATH="${VIRTUAL_ENV}/bin:${PATH}"
+            unset PYTHONHOME
         else
             echo "Not activating virtual environment for device: $device to avoid pointless long loading times. Please activate it manually if you want to use it."
             continue
@@ -234,13 +357,18 @@ for device in $devices; do
         echo "Python virtual environment is already activated. (VIRTUAL_ENV=$VIRTUAL_ENV)"
     fi
 
+    if [ "$env_created" != true ] && [ "$runtime_changed" != true ] && _cmi_runtime_ready "$python_env" "$device"; then
+        echo "Prepared SmartSim runtime is ready for device: $device"
+        continue
+    fi
+
     # Check if smartsim is already installed
     if python -c "import smartsim" >/dev/null 2>&1; then
         echo "smartsim is already installed in the virtual environment."
     else
         # Installing smartsim python package
         echo "Installing smartsim python package..."
-        pip install smartsim
+        pip install smartsim || { echo "ERROR: failed to install smartsim" >&2; return 1; }
         runtime_changed=true
     fi
 
@@ -309,32 +437,36 @@ for device in $devices; do
     fi
 
 
-    pip install -r requirements.txt
+    if [ "$env_created" = true ] || [ "$runtime_changed" = true ]; then
+        pip install -r "${SCRIPT_DIR}/requirements.txt" || { echo "ERROR: failed to install requirements" >&2; return 1; }
 
-    runtime_lib_dir="$python_env/runtime_libs"
-    mkdir -p "$runtime_lib_dir"
-    if [ -f "$RUNTIME_LIBSTDCPP_SOURCE" ]; then
-        if strings "$RUNTIME_LIBSTDCPP_SOURCE" 2>/dev/null | grep -q GLIBCXX_3.4.32; then
-            :
+        runtime_lib_dir="$python_env/runtime_libs"
+        mkdir -p "$runtime_lib_dir"
+        if [ -f "$RUNTIME_LIBSTDCPP_SOURCE" ]; then
+            if strings "$RUNTIME_LIBSTDCPP_SOURCE" 2>/dev/null | grep -q GLIBCXX_3.4.32; then
+                :
+            else
+                echo "Warning: bundled runtime libstdc++ does not report GLIBCXX_3.4.32 (source: $RUNTIME_LIBSTDCPP_SOURCE)"
+            fi
+            if [ ! -f "$runtime_lib_dir/libstdc++.so.6" ] || ! cmp -s "$RUNTIME_LIBSTDCPP_SOURCE" "$runtime_lib_dir/libstdc++.so.6"; then
+                cp -f "$RUNTIME_LIBSTDCPP_SOURCE" "$runtime_lib_dir/libstdc++.so.6"
+                echo "Bundled runtime libstdc++ from GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION} into $runtime_lib_dir"
+                runtime_changed=true
+            else
+                echo "Runtime libstdc++ already up-to-date in $runtime_lib_dir"
+            fi
         else
-            echo "Warning: bundled runtime libstdc++ does not report GLIBCXX_3.4.32 (source: $RUNTIME_LIBSTDCPP_SOURCE)"
+            echo "Warning: compatible runtime libstdc++ source not found at $RUNTIME_LIBSTDCPP_SOURCE"
         fi
-        if [ ! -f "$runtime_lib_dir/libstdc++.so.6" ] || ! cmp -s "$RUNTIME_LIBSTDCPP_SOURCE" "$runtime_lib_dir/libstdc++.so.6"; then
-            cp -f "$RUNTIME_LIBSTDCPP_SOURCE" "$runtime_lib_dir/libstdc++.so.6"
-            echo "Bundled runtime libstdc++ from GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION} into $runtime_lib_dir"
-            runtime_changed=true
-        else
-            echo "Runtime libstdc++ already up-to-date in $runtime_lib_dir"
+        if [ -f "$RUNTIME_LIBGCC_SOURCE" ]; then
+            if [ ! -f "$runtime_lib_dir/libgcc_s.so.1" ] || ! cmp -s "$RUNTIME_LIBGCC_SOURCE" "$runtime_lib_dir/libgcc_s.so.1"; then
+                cp -f "$RUNTIME_LIBGCC_SOURCE" "$runtime_lib_dir/libgcc_s.so.1"
+                echo "Bundled runtime libgcc_s from GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION} into $runtime_lib_dir"
+                runtime_changed=true
+            fi
         fi
     else
-        echo "Warning: compatible runtime libstdc++ source not found at $RUNTIME_LIBSTDCPP_SOURCE"
-    fi
-    if [ -f "$RUNTIME_LIBGCC_SOURCE" ]; then
-        if [ ! -f "$runtime_lib_dir/libgcc_s.so.1" ] || ! cmp -s "$RUNTIME_LIBGCC_SOURCE" "$runtime_lib_dir/libgcc_s.so.1"; then
-            cp -f "$RUNTIME_LIBGCC_SOURCE" "$runtime_lib_dir/libgcc_s.so.1"
-            echo "Bundled runtime libgcc_s from GCCcore/${RUNTIME_LIBSTDCPP_GCCCORE_VERSION} into $runtime_lib_dir"
-            runtime_changed=true
-        fi
+        echo "Runtime requirements and libs already prepared in $python_env"
     fi
 
     if [ "$runtime_changed" = true ]; then
@@ -400,36 +532,29 @@ compile=false
 if [ -d "${SMARTREDIS_DIR}" ]; then
     echo "SmartRedis directory already exists (${SMARTREDIS_DIR}). Skipping clone."
 
-    # Check the existing repository state without relying on shell cwd.
-    current_branch=$(git -C "${SMARTREDIS_DIR}" rev-parse --abbrev-ref HEAD)
-    if [ "$current_branch" != "$smartsim_branch" ]; then
-        echo "Current branch is $current_branch, expected $smartsim_branch. Attempting to switch branches..."
-        git -C "${SMARTREDIS_DIR}" checkout $smartsim_branch || { echo "Failed to switch to branch $smartsim_branch. Please check the SmartRedis directory."; exit 1; }
-        compile=true
+    current_commit=$(git -C "${SMARTREDIS_DIR}" rev-parse HEAD 2>/dev/null || true)
+    if [ "$current_commit" = "$smartsim_commit" ]; then
+        echo "Already at the expected commit: $current_commit"
     else
-        echo "Already on the correct branch: $current_branch"
+        echo "Current commit is ${current_commit:-unknown}, expected $smartsim_commit. Checking out the expected commit..."
+        git -C "${SMARTREDIS_DIR}" checkout --detach "${smartsim_commit}" || { echo "Failed to checkout SmartRedis commit $smartsim_commit. Please check the SmartRedis directory." >&2; return 1; }
+        compile=true
     fi
-
-    # Check if the existing SmartRedis directory is at the correct commit
-#    current_commit=$(git -C "${SMARTREDIS_DIR}" rev-parse HEAD)
-#    if [ "$current_commit" != "$smartsim_commit" ]; then
-#        echo "Current commit is $current_commit, expected $smartsim_commit. Attempting to reset to the correct commit..."
-#        git -C "${SMARTREDIS_DIR}" reset --hard $smartsim_commit || { echo "Failed to reset to commit $smartsim_commit. Please check the SmartRedis directory."; exit 1; }
-#        compile=true
-#    else
-#        echo "Already at the correct commit: $current_commit"
-#    fi
 else
-    echo "Cloning SmartRedis repository (${smartsim_branch} branch, commit ${echo $smartsim_commit | head -c 8})..."
+    echo "Cloning SmartRedis repository (${smartsim_branch} branch, commit ${smartsim_commit})..."
 
-    git clone "${smartsim_repo}" "${SMARTREDIS_DIR}" && \
-    cd "${SMARTREDIS_DIR}" && \
-    git checkout "${smartsim_commit}" && \
-    cd .. || { echo "Failed to clone and checkout SmartRedis."; exit 1; }
+    git clone "${smartsim_repo}" "${SMARTREDIS_DIR}" || { echo "Failed to clone SmartRedis." >&2; return 1; }
+    git -C "${SMARTREDIS_DIR}" checkout --detach "${smartsim_commit}" || { echo "Failed to checkout SmartRedis commit $smartsim_commit." >&2; return 1; }
     compile=true
 fi
 
 installed_lib="${SMARTREDIS_DIR}/install/lib64/libsmartredis.so"
+smartredis_install_dir="${SMARTREDIS_DIR}/install"
+if [ -L "$smartredis_install_dir" ]; then
+    echo "Removing legacy SmartRedis install symlink: $(readlink "$smartredis_install_dir")"
+    rm -f "$smartredis_install_dir" || { echo "ERROR: failed to remove legacy SmartRedis install symlink" >&2; return 1; }
+    compile=true
+fi
 if [ ! -f "$installed_lib" ]; then
     echo "SmartRedis installed library is missing. A rebuild is required."
     compile=true
@@ -440,7 +565,6 @@ fi
 
 if [ "$compile" = true ]; then
 
-    cd "${SMARTREDIS_DIR}"
 # Debug: Print current environment and compiler info
     echo ""
     echo "=== SmartRedis Build Environment ==="
@@ -454,8 +578,7 @@ if [ "$compile" = true ]; then
     echo "=================================="
     echo ""
 
-    make lib -j 4
-    cd ..
+    make -C "${SMARTREDIS_DIR}" lib -j 4 || { echo "ERROR: SmartRedis build failed" >&2; return 1; }
 fi
 
 
@@ -463,10 +586,21 @@ export smartredis_DIR=${SMARTREDIS_DIR}/cmake
 
 echo "Current directory: $(pwd)"
 
-. ./env.sh
+. "${SCRIPT_DIR}/env.sh" || return 1
 
 #mkdir -p build && \
 #cd build && \
 #cmake .. -DCMAKE_INSTALL_PREFIX="${base_dir}/SmartRedis/install" -DBUILD_FORTRAN=OFF #-DBUILD_PYTHON=OFF -DBUILD_SHARED_LIBS=ON -DCMAKE_BUILD_TYPE=Release -DPEDANTIC=OFF #-DRETAIN_RPATH=ON && \
 #make -j 4 && \
 #make install
+
+    return 0
+}
+
+_cmi_rc=0
+_cmi_install_main "$@" || _cmi_rc=$?
+cd -- "${_CMI_CALLER_PWD}" 2>/dev/null || true
+if [ "${_CMI_SOURCED:-0}" = "1" ]; then
+    return "${_cmi_rc}"
+fi
+exit "${_cmi_rc}"
