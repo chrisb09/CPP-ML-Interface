@@ -16,6 +16,7 @@
 #include <chrono>
 #include <fstream>
 #include <iomanip>
+#include <memory>
 
 #if defined(WITH_SMARTSIM)
 #include "client.h"
@@ -50,7 +51,10 @@ class MLCouplingLibrarySmartsim : public MLCouplingLibrary<In, Out>
 
 // local variables
 #if defined(WITH_SMARTSIM)
-    SmartRedis::Client *client;
+    std::unique_ptr<SmartRedis::Client> client;
+#if defined(MLCOUPLING_PROVIDER_HAS_MPI)
+    std::unique_ptr<mlcoupling::smartsim_upload_chains::MpiChain> upload_chain;
+#endif
 #endif
 
     // parameters
@@ -134,6 +138,100 @@ class MLCouplingLibrarySmartsim : public MLCouplingLibrary<In, Out>
         return static_cast<int>(parsed);
     }
 
+    static int legacy_upload_chains()
+    {
+        const char* raw = std::getenv("SMARTSIM_MPI_SEQUENTIAL_PUT");
+        if (!raw)
+            return 0;
+        const std::string_view value(raw);
+        return value == "true" || value == "YES" ? 1 : env_int("SMARTSIM_MPI_SEQUENTIAL_PUT", 0);
+    }
+
+    std::string input_tensor_key(std::size_t tensor_index) const
+    {
+        if (this->tf_input_keys.empty())
+            return key_balancer.prefix_key("input_" + std::to_string(this->rank) + "_" +
+                                           std::to_string(tensor_index));
+        guarantee(tensor_index < this->tf_input_keys.size(), "Not enough tf_input_keys provided for multi-input model.");
+        return key_balancer.prefix_key(this->tf_input_keys[tensor_index]);
+    }
+
+    int model_gpu_offset() const noexcept
+    {
+        return this->is_per_ml_node ? this->local_rank : std::max(0, this->rank);
+    }
+
+#if defined(WITH_SMARTSIM)
+    void configure_upload_chains(int upload_chain_comm_f, const std::string& ssdb)
+    {
+        const char* raw = std::getenv("SMARTSIM_MPI_PUT_CHAINS_PER_GPU");
+        if (!raw || !*raw || std::string_view(raw) == "0")
+            return;
+        char* end = nullptr;
+        errno = 0;
+        const long count = std::strtol(raw, &end, 10);
+        if (end == raw || *end != '\0' || errno == ERANGE || count < 1 || count > INT_MAX)
+            throw std::invalid_argument("SMARTSIM_MPI_PUT_CHAINS_PER_GPU must be a positive integer or 0");
+
+#if defined(MLCOUPLING_PROVIDER_HAS_MPI)
+        int initialized = 0;
+        MPI_Initialized(&initialized);
+        if (!initialized || upload_chain_comm_f == -1)
+            throw std::invalid_argument("SmartSim per-GPU chains require the solver communicator (upload_chain_comm_f)");
+        const MPI_Comm solver = MPI_Comm_f2c(static_cast<MPI_Fint>(upload_chain_comm_f));
+        if (solver == MPI_COMM_NULL)
+            throw std::invalid_argument("SmartSim per-GPU chains require a non-null solver communicator");
+
+        std::string shard = ssdb;
+        std::string error;
+        int gpu = 0;
+        try {
+            if (legacy_upload_chains() > 0)
+                throw std::invalid_argument("Set only one of SMARTSIM_MPI_PUT_CHAINS_PER_GPU and SMARTSIM_MPI_SEQUENTIAL_PUT");
+            if (this->device != "GPU" || this->num_gpus < 1)
+                throw std::invalid_argument("SmartSim per-GPU chains require GPU inference");
+            gpu = this->first_gpu + model_gpu_offset() % this->num_gpus;
+
+            // Clustered MODELEXECUTE chooses the shard of the first input key.
+            // Use SmartRedis's own prefix/slot lookup, as in put_tensor and run_model.
+            const auto key = input_tensor_key(0);
+            const auto model_location = client->get_tensor_key_location(key, true);
+            if (model_location.is_cluster) {
+                const auto upload_location = client->get_tensor_key_location(key, false);
+                shard = model_location.shard_address;
+                if (shard.empty() || shard != upload_location.shard_address)
+                    throw std::runtime_error("SmartSim input upload and inference do not route to the same Redis shard");
+            }
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        const int failed = !error.empty();
+        int any_failed = 0;
+        MPI_Allreduce(&failed, &any_failed, 1, MPI_INT, MPI_MAX, solver);
+        if (any_failed)
+            throw std::runtime_error(failed ? error : "SmartSim upload chain setup failed on another solver rank");
+
+        upload_chain = std::make_unique<mlcoupling::smartsim_upload_chains::MpiChain>();
+        upload_chain->initialize(solver, shard, gpu, static_cast<int>(count));
+        const auto& link = upload_chain->link();
+        int solver_rank = 0;
+        MPI_Comm_rank(solver, &solver_rank);
+        logging::info("SMARTSIM_UPLOAD_CHAIN rank=" + std::to_string(this->rank) +
+                      " solver_rank=" + std::to_string(solver_rank) +
+                      " source_host_rank=" + std::to_string(upload_chain->host()) +
+                      " shard=" + shard + " gpu=" + std::to_string(gpu) +
+                      " chain=" + std::to_string(link.chain) +
+                      " position=" + std::to_string(link.position) +
+                      " length=" + std::to_string(link.length) +
+                      " previous=" + std::to_string(link.previous) + " next=" + std::to_string(link.next));
+#else
+        (void)upload_chain_comm_f;
+        (void)ssdb;
+        throw std::invalid_argument("SmartSim per-GPU chains require an MPI build");
+#endif
+    }
+#endif
+
     static int resolve_nodes(int configured_nodes)
     {
         if (configured_nodes >= 0)
@@ -188,7 +286,8 @@ private:
                                const std::vector<std::string> &tf_input_keys = {}, // New parameter
                                MLCouplingData<In>* input_after_preprocessing = nullptr,
                                MLCouplingData<Out> *output_before_postprocessing = nullptr,
-                               std::string db_layout = "shared")
+                               std::string db_layout = "shared",
+                               int upload_chain_comm_f = -1)
         : device(std::move(device)),
           model_backend(std::move(model_backend)),
           model_name(std::move(model_name)),
@@ -392,7 +491,8 @@ private:
 
         int world_rank = this->rank;
 
-        client = new SmartRedis::Client("solver_" + std::to_string(world_rank));
+        client = std::make_unique<SmartRedis::Client>("solver_" + std::to_string(world_rank));
+        configure_upload_chains(upload_chain_comm_f, ssdb);
 
         bool is_multi = (std::getenv("MLCOUPLING_MULTI_MODEL") != nullptr);
         bool should_load_model = this->is_per_ml_node ? (this->is_db_leader || is_multi) : (this->rank == 0 || is_multi);
@@ -502,8 +602,9 @@ public:
                                const std::vector<std::string>& tf_input_keys = {},
                                MLCouplingData<In>* input_after_preprocessing = nullptr,
                                MLCouplingData<Out> *output_before_postprocessing = nullptr,
-                               std::string db_layout = "shared")
-        : MLCouplingLibrarySmartsim(std::move(device), std::move(model_backend), std::move(model_path), std::string_view(), std::move(model_name), std::move(host), port, std::vector<std::string>(), std::vector<int>(), nodes, num_gpus, first_gpu, batch_size, min_batch_size, min_batch_timeout, command_timeout, socket_timeout, model_timeout, tf_input_labels, tf_output_labels, tf_input_keys, input_after_preprocessing, output_before_postprocessing, std::move(db_layout)) {};
+                               std::string db_layout = "shared",
+                               int upload_chain_comm_f = -1)
+        : MLCouplingLibrarySmartsim(std::move(device), std::move(model_backend), std::move(model_path), std::string_view(), std::move(model_name), std::move(host), port, std::vector<std::string>(), std::vector<int>(), nodes, num_gpus, first_gpu, batch_size, min_batch_size, min_batch_timeout, command_timeout, socket_timeout, model_timeout, tf_input_labels, tf_output_labels, tf_input_keys, input_after_preprocessing, output_before_postprocessing, std::move(db_layout), upload_chain_comm_f) {};
 
     MLCouplingLibrarySmartsim(std::string device,
                                std::string model_backend,
@@ -525,8 +626,9 @@ public:
                                const std::vector<std::string>& tf_input_keys = {},
                                MLCouplingData<In>* input_after_preprocessing = nullptr,
                                MLCouplingData<Out> *output_before_postprocessing = nullptr,
-                               std::string db_layout = "shared")
-        : MLCouplingLibrarySmartsim(std::move(device), std::move(model_backend), std::string(), std::move(model), std::move(model_name), std::move(host), port, std::vector<std::string>(), std::vector<int>(), nodes, num_gpus, first_gpu, batch_size, min_batch_size, min_batch_timeout, command_timeout, socket_timeout, model_timeout, tf_input_labels, tf_output_labels, tf_input_keys, input_after_preprocessing, output_before_postprocessing, std::move(db_layout)) {};
+                               std::string db_layout = "shared",
+                               int upload_chain_comm_f = -1)
+        : MLCouplingLibrarySmartsim(std::move(device), std::move(model_backend), std::string(), std::move(model), std::move(model_name), std::move(host), port, std::vector<std::string>(), std::vector<int>(), nodes, num_gpus, first_gpu, batch_size, min_batch_size, min_batch_timeout, command_timeout, socket_timeout, model_timeout, tf_input_labels, tf_output_labels, tf_input_keys, input_after_preprocessing, output_before_postprocessing, std::move(db_layout), upload_chain_comm_f) {};
 
     void validate_parameter(const std::string &device,
                             const std::string &model_backend,
@@ -723,21 +825,23 @@ public:
         // Limitations / Nuances:
         //   This token passing operates sequentially across MPI_COMM_WORLD (assumes a single shared DB).
         //   In multi-database / sharded setups, token passing should ideally group ranks per DB node.
-        int num_chains = 0;
-        const char* env_chains = std::getenv("SMARTSIM_MPI_SEQUENTIAL_PUT");
-        if (env_chains) {
-            std::string s(env_chains);
-            if (s == "true" || s == "YES" || s == "1") {
-                num_chains = 1;
-            } else {
-                try { num_chains = std::stoi(s); } catch (...) { num_chains = 0; }
-            }
-        }
-
 #if defined(MLCOUPLING_PROVIDER_HAS_MPI)
+        const int num_chains = upload_chain ? 0 : legacy_upload_chains();
         int mpi_initialized = 0;
         int world_size = 1;
-        if (num_chains > 0) {
+        if (upload_chain) {
+#ifdef USE_SCOREP
+            if (profile_details) {
+                SCOREP_USER_REGION_BEGIN(handle_smartsim_token_wait, "smartsim_token_wait", SCOREP_USER_REGION_TYPE_COMMON)
+            }
+#endif
+            upload_chain->wait();
+#ifdef USE_SCOREP
+            if (profile_details) {
+                SCOREP_USER_REGION_END(handle_smartsim_token_wait)
+            }
+#endif
+        } else if (num_chains > 0) {
             MPI_Initialized(&mpi_initialized);
             if (mpi_initialized) {
                 MPI_Comm_size(MPI_COMM_WORLD, &world_size);
@@ -785,14 +889,7 @@ public:
             std::vector<std::string> input_tensor_names;
             for (size_t tensor_index = 0; tensor_index < input_data_after_preprocessing.size(); ++tensor_index)
             {
-                std::string input_name;
-                if (this->tf_input_keys.empty()) {
-                    input_name = "input_" + std::to_string(this->rank) + "_" + std::to_string(tensor_index);
-                } else {
-                    guarantee(tensor_index < this->tf_input_keys.size(), "Not enough tf_input_keys provided for multi-input model.");
-                    input_name = this->tf_input_keys[tensor_index];
-                }
-                input_name = key_balancer.prefix_key(input_name);
+                const std::string input_name = input_tensor_key(tensor_index);
                 
                 auto &tensor = input_data_after_preprocessing[tensor_index];
                 
@@ -837,7 +934,9 @@ public:
             for (const auto &name : input_tensor_names) { logging::debug("  " + name); }
 
 #if defined(MLCOUPLING_PROVIDER_HAS_MPI)
-            if (num_chains > 0 && mpi_initialized && (chunk_idx + 1 == num_chunks)) {
+            if (upload_chain && chunk_idx + 1 == num_chunks) {
+                upload_chain->release();
+            } else if (num_chains > 0 && mpi_initialized && (chunk_idx + 1 == num_chunks)) {
                 if (this->is_per_ml_node) {
                     if (this->block_size > 1 && (this->local_rank + num_chains) < this->block_size) {
                         int token = 1;
@@ -873,8 +972,7 @@ public:
                 }
 #endif
                 if (this->device == "GPU") {
-                    const int offset = this->is_per_ml_node ? this->local_rank : (this->rank >= 0 ? this->rank : 0);
-                    client->run_model_multigpu(this->model_name, input_tensor_names, output_tensor_names, offset, this->first_gpu, this->num_gpus);
+                    client->run_model_multigpu(this->model_name, input_tensor_names, output_tensor_names, model_gpu_offset(), this->first_gpu, this->num_gpus);
                 } else {
                     client->run_model(this->model_name, input_tensor_names, output_tensor_names);
                 }
