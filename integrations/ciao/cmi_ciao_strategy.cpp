@@ -175,6 +175,11 @@ extern "C" void *cmi_ciao_create(int strategy_id,
                 }
                 return out;
             };
+            // app_comm is a Fortran MPI_Fint; 0 means "unset -> world", the
+            // same convention as the AIx branch above. The per-GPU upload
+            // chains (SMARTSIM_MPI_PUT_CHAINS_PER_GPU) need a real solver
+            // communicator, so resolve it here instead of passing a raw 0.
+            const int upload_comm = (app_comm == 0) ? MPI_Comm_c2f(MPI_COMM_WORLD) : app_comm;
             handle->library = std::make_unique<MLCouplingLibrarySmartsim<float, float>>(
                 /*device=*/env_or("CMI_CIAO_SMARTSIM_DEVICE", "GPU"),
                 /*model_backend=*/env_or("CMI_CIAO_SMARTSIM_MODEL_BACKEND", "TORCH"),
@@ -196,8 +201,10 @@ extern "C" void *cmi_ciao_create(int strategy_id,
                 /*tf_input_keys=*/std::vector<std::string>(),
                 &handle->input_data,
                 &handle->output_data,
-                /*db_layout=*/env_or("CMI_CIAO_SMARTSIM_DB_LAYOUT", "shared"));
+                /*db_layout=*/env_or("CMI_CIAO_SMARTSIM_DB_LAYOUT", "shared"),
+                /*upload_chain_comm_f=*/upload_comm);
 #else
+            (void)app_comm;
             set_error("cmi_ciao_create: SmartSim strategy requested but CMI was built without WITH_SMARTSIM");
             return nullptr;
 #endif
